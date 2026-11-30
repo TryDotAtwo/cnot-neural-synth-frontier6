@@ -1,5 +1,5 @@
 {
-  "purpose": "Check 8x RTX 3060 availability for a training-speed pilot without changing any resource",
+  "purpose": "Check on-demand and interruptible 8x RTX 3060 availability without changing any resource",
   "hardware": "8x3060",
-  "revision": 2
+  "revision": 3
 }
