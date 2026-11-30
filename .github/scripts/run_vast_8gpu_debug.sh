@@ -40,23 +40,69 @@ limit() {
     if ((max>remain)); then max=$remain; fi
     timeout --signal=TERM --kill-after=10s "$max" "$@"
 }
-mark bootstrap
+mark gpu_environment
+torch_lib_and_arch=$(python3 - <<'TORCH'
+import torch
+from pathlib import Path
+assert torch.__version__.split("+")[0] == "2.9.0" and torch.version.cuda == "12.8"
+assert torch.cuda.device_count() == 8
+caps = {torch.cuda.get_device_capability(i) for i in range(8)}
+assert len(caps) == 1
+major, minor = caps.pop()
+print(f"{major}.{minor}")
+print(Path(torch.__file__).resolve().parent / "lib")
+TORCH
+)
+[[ "$torch_lib_and_arch" == *$'\n'* ]]
+arch=${torch_lib_and_arch%%$'\n'*}
+torch_lib=${torch_lib_and_arch#*$'\n'}
+[[ "$arch" =~ ^[0-9]+\.[0-9]$ && -f "$torch_lib/libtorch_cuda.so" ]]
+arch_number="${arch/.}"
+touch "$status/gpu_count_8" "$status/sm_$arch_number"
+toolkit=/usr/local/cuda
+export LD_LIBRARY_PATH="$torch_lib:$toolkit/lib64:$LD_LIBRARY_PATH"
+export CNOT103_CUDA_ARCHITECTURES="$arch_number" TORCH_CUDA_ARCH_LIST="$arch"
+
+mark probe_source
+probe=${CNOT8_DEBUG_PROBE_SOURCE:-}
+if [[ -z "$probe" && -n "${BASH_SOURCE[0]:-}" ]]; then
+    probe="$(dirname -- "${BASH_SOURCE[0]}")/cnot8_debug_probe.py"
+fi
+if [[ ! -f "$probe" ]]; then
+    probe="$root/cnot8_debug_probe.py"
+    limit 45 python3 - "$rev" "$probe" <<'PYTHON'
+import pathlib
+import sys
+import urllib.request
+
+revision, destination = sys.argv[1:]
+url = (
+    "https://raw.githubusercontent.com/TryDotAtwo/cnot-neural-synth-frontier6/"
+    f"{revision}/.github/scripts/cnot8_debug_probe.py"
+)
+with urllib.request.urlopen(url, timeout=20) as response:
+    source = response.read(64 * 1024 + 1)
+if not 0 < len(source) <= 64 * 1024:
+    raise ValueError("invalid diagnostic source size")
+compile(source, destination, "exec")
+pathlib.Path(destination).write_bytes(source)
+PYTHON
+fi
+mark nccl
+limit 380 python3 "$probe" "$root" "$status" >"$root/nccl.private.log" 2>&1
+
+mark os_tools
 need=0
 for binary in git curl cmake c++ make; do command -v "$binary" >/dev/null || need=1; done
 if ((need)); then
     limit 120 apt-get update -qq
     limit 180 apt-get install -y -qq git curl ca-certificates cmake build-essential
 fi
+mark cmake
 if ! cmake --version | python3 -c 'import sys; raise SystemExit(tuple(map(int,sys.stdin.readline().split()[-1].split(".")[:2])) < (3,24))'; then
     limit 120 python3 -m pip install --disable-pip-version-check --no-cache-dir cmake==3.31.6
 fi
-mapfile -t cards < <(nvidia-smi --query-gpu=compute_cap --format=csv,noheader)
-[[ "${#cards[@]}" == 8 ]]
-arch="${cards[0]}"
-[[ "$arch" =~ ^[0-9]+\.[0-9]$ ]]
-for cap in "${cards[@]}"; do [[ "$cap" == "$arch" ]]; done
-arch_number="${arch/.}"
-touch "$status/gpu_count_8" "$status/sm_$arch_number"
+mark rust_install
 if ! command -v cargo >/dev/null; then
     limit 180 bash -o pipefail -c 'curl -fsSL --retry 2 https://sh.rustup.rs | sh -s -- -y --profile minimal' &
     rust_pid=$!
@@ -73,23 +119,9 @@ git -C "$repo" sparse-checkout set --no-cone '/.github/' '/native/'
 limit 140 git -C "$repo" checkout -q --detach FETCH_HEAD
 [[ $(git -C "$repo" rev-parse HEAD) == "$rev" ]]
 scripts="$repo/.github/scripts"
-toolkit=/usr/local/cuda
-torch_lib=$(python3 - <<'TORCH'
-import torch
-from pathlib import Path
-assert torch.__version__.split("+")[0]=="2.9.0" and torch.version.cuda=="12.8"
-assert torch.cuda.device_count()==8
-print(Path(torch.__file__).resolve().parent/"lib")
-TORCH
-)
 export LIBTORCH_USE_PYTORCH=1 PYTHON=/opt/conda/bin/python3 VIRTUAL_ENV=/opt/conda
 export CUDA_HOME="$toolkit" CUDAToolkit_ROOT="$toolkit" CUDA_TOOLKIT_ROOT_DIR="$toolkit" CUDACXX="$toolkit/bin/nvcc"
-export LD_LIBRARY_PATH="$torch_lib:$toolkit/lib64:$LD_LIBRARY_PATH"
-export CNOT103_CUDA_ARCHITECTURES="$arch_number" TORCH_CUDA_ARCH_LIST="$arch"
 export CARGO_TARGET_DIR="$root/cargo" CARGO_BUILD_JOBS=12
-mark nccl
-limit 380 python3 "$scripts/cnot8_debug_probe.py" "$root" "$status" >"$root/nccl.private.log" 2>&1 &
-probe_pid=$!
 mark dataset
 mkdir "$root/data"
 GITHUB_ENV="$root/holdout.env" python3 "$scripts/fetch_public_holdout.py" --discover-current-pin
@@ -100,15 +132,15 @@ limit 180 python3 "$scripts/rebuild_frozen_dataset.py" --experiment-root "$root"
     --expected-holdout-revision "$CNOT103_HOLDOUT_REVISION" --expected-holdout-sha256 "$CNOT103_HOLDOUT_SHA256" --seed 202611190001
 sha=$(<"$root/data/frozen.sha256")
 [[ "$sha" =~ ^[a-f0-9]{64}$ ]]
-mark build
+mark rust_install
 [[ -z "$rust_pid" ]] || wait "$rust_pid"
+mark build
 limit 900 cargo build --release --locked --features cuda --manifest-path "$repo/native/Cargo.toml" --bin cnot103-train --bin cnot103-validate-manifest --bin cnot103-validate-data
 mark seal
 "$CARGO_TARGET_DIR/release/cnot103-validate-data" "$root/data/frozen.json" "$sha"
 python3 "$scripts/rebuild_frozen_dataset.py" --finalize-dataset --experiment-root "$root" \
     --output "$root/data/frozen.json" --receipt "$root/data/build.receipt.json" --expected-dataset-sha256 "$sha"
 mark choose_mode
-wait "$probe_pid"
 mode=$(<"$root/mode")
 [[ "$mode" == default || "$mode" == single || "$mode" == single_fenced ]]
 if [[ "$mode" != default ]]; then
