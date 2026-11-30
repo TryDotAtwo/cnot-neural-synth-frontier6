@@ -61,6 +61,7 @@ class TrainingManifestTests(unittest.TestCase):
         )
         self.assertEqual(manifest["feature_policy"]["schema_id"], FEATURE_SCHEMA)
         self.assertEqual(manifest["objective"]["sampled_neighbor_count"], 4)
+        self.assertIs(manifest["objective"]["cache_root_f08"], False)
         self.assertEqual(provenance["model_input_slots"], MODEL_INPUT_COUNT)
         self.assertEqual(provenance["target_attempts"], TARGET_ATTEMPTS)
         self.assertEqual(provenance["profile_source_repository"], self.profile["source"]["repository"])
@@ -86,6 +87,8 @@ class TrainingManifestTests(unittest.TestCase):
         self.assertEqual(resumed["training"]["attempts"], 249_998)
         self.assertEqual(resumed["training"]["target_attempts"], 250_000)
         self.assertEqual(resumed_provenance["invocation_attempts"], 249_998)
+        self.assertEqual(initial["objective"], resumed["objective"])
+        self.assertIs(resumed["objective"]["cache_root_f08"], False)
         with self.assertRaises(ValueError):
             build_manifest(
                 self.profile, self.profile_bytes,
@@ -285,7 +288,7 @@ class TrainingManifestTests(unittest.TestCase):
                 )
 
 
-    def test_cli_self_test_accepts_eight_gpus_and_explicit_batch(self):
+    def test_cli_self_test_accepts_eight_gpus_and_explicit_cache_and_batch(self):
         import subprocess
         import sys
 
@@ -300,6 +303,7 @@ class TrainingManifestTests(unittest.TestCase):
                     "8",
                     "--batch-size",
                     "16",
+                    "--cache-root-f08",
                     "--output",
                     str(output),
                 ],
@@ -315,6 +319,7 @@ class TrainingManifestTests(unittest.TestCase):
             )
             self.assertEqual(manifest["training"]["cuda_devices"], list(range(8)))
             self.assertEqual(manifest["training"]["batch_size"], 16)
+            self.assertIs(manifest["objective"]["cache_root_f08"], True)
             self.assertEqual(provenance["gpu_count"], 8)
 
 
