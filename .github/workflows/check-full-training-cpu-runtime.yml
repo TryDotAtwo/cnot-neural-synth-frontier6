@@ -230,7 +230,8 @@ jobs:
               --dataset-path "$dataset" \
               --dataset-sha256 "$dataset_sha" \
               --checkpoint-dir "$RUNNER_TEMP/cnot103-checkpoints" \
-              --attempts 1 --target-attempts 1 \
+              --attempts 157 --target-attempts 15625 --gpu-count 8 --batch-size 64 \
+              --checkpoint-every-attempts 1024 --prevalidated-device-closure-audit --require-all-updates \
               --output "$manifest" >"$RUNNER_TEMP/cnot103-manifest-builder.log" 2>&1; then
               if "$validator" "$manifest" >"$RUNNER_TEMP/cnot103-manifest-valid.log" 2>&1 \
                 && grep -Fq 'manifest_profile=valid' "$RUNNER_TEMP/cnot103-manifest-valid.log" \

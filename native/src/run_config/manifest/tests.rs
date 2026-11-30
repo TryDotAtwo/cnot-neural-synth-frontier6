@@ -14,6 +14,7 @@ fn target_attempts_are_absolute_and_clamped_to_each_invocation() {
         target_attempts: Some(250_000),
         batch_size: 4,
         checkpoint_every_attempts: 2_500,
+        require_all_updates: false,
     };
     assert_eq!(training.attempts_for_progress(0).unwrap(), 10_000);
     assert_eq!(training.attempts_for_progress(249_995).unwrap(), 5);
