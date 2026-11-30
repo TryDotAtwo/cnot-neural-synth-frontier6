@@ -135,7 +135,7 @@ def existing_rebuild_budget_allows(row: object, spent: object) -> bool:
     )
 
 
-def offer_search_payload(*, a100_pilot: bool = False) -> dict:
+def offer_search_payload(*, a100_pilot: bool = False, pilot_3060: bool = False) -> dict:
     """Exact read-only quote contract; allocated_storage controls price and create size."""
     return {
         "limit": 100,
@@ -145,7 +145,7 @@ def offer_search_payload(*, a100_pilot: bool = False) -> dict:
         "rented": {"eq": False},
         "gpu_name": (
             {"in": ["A100 SXM4", "A100 SXM4 40GB", "A100 SXM4 80GB"]}
-            if a100_pilot else {"eq": "RTX_3060"}
+            if a100_pilot else {"in": ["RTX 3060", "RTX_3060"]} if pilot_3060 else {"eq": "RTX_3060"}
         ),
         "num_gpus": {"eq": 8 if a100_pilot else 2},
         "gpu_ram": {"gte": A100_PILOT_MIN_GPU_MEMORY_MB if a100_pilot else MIN_GPU_MEMORY_MB},
@@ -154,17 +154,17 @@ def offer_search_payload(*, a100_pilot: bool = False) -> dict:
         "reliability": {"gte": MIN_RELIABILITY},
         "direct_port_count": {"gte": 1},
         "disk_space": {"gte": DISK_GB},
-        "duration": {"gte": A100_PILOT_DURATION_SECONDS if a100_pilot else MIN_OFFER_DURATION_SECONDS},
+        "duration": {"gte": A100_PILOT_DURATION_SECONDS if a100_pilot or pilot_3060 else MIN_OFFER_DURATION_SECONDS},
         "allocated_storage": DISK_GB,
     }
 
 
 def eligible_offers(
-    rows: object, query: object | None = None, *, a100_pilot: bool = False
+    rows: object, query: object | None = None, *, a100_pilot: bool = False, pilot_3060: bool = False
 ) -> list[dict]:
     if not isinstance(rows, list):
         raise GateError("offer inventory has an unknown shape")
-    expected = offer_search_payload(a100_pilot=a100_pilot)
+    expected = offer_search_payload(a100_pilot=a100_pilot, pilot_3060=pilot_3060)
     contract = expected if query is None else query
     if not isinstance(contract, dict):
         raise GateError("offer quote request has an unknown shape")
@@ -378,9 +378,9 @@ def is_8xa100_sxm4(row: dict) -> bool:
     )
 
 
-def offer_quote(*, a100_pilot: bool = False, interruptible: bool = False) -> tuple[bool, list[dict]]:
+def offer_quote(*, a100_pilot: bool = False, interruptible: bool = False, pilot_3060: bool = False) -> tuple[bool, list[dict]]:
     """Return whether the raw market is empty and its eligible offers."""
-    query = offer_search_payload(a100_pilot=a100_pilot)
+    query = offer_search_payload(a100_pilot=a100_pilot, pilot_3060=pilot_3060)
     # Vast's offer search is a read-only POST. allocated_storage is a top-level
     # price input; disk_space only requires enough free host capacity.
     request = query
@@ -391,14 +391,14 @@ def offer_quote(*, a100_pilot: bool = False, interruptible: bool = False) -> tup
         request["order"] = [["min_bid" if interruptible else "dph_total", "asc"]]
         if interruptible:
             request["type"] = "bid"
-    payload = probe.api_json(api_key(), "/bundles/" if a100_pilot else "/bundles", "POST", request)
+    payload = probe.api_json(api_key(), "/bundles/" if a100_pilot or pilot_3060 else "/bundles", "POST", request)
     rows = payload if isinstance(payload, list) else (
         payload.get("offers", payload.get("results"))
         if isinstance(payload, dict) else None
     )
     if not isinstance(rows, list):
         raise GateError("offer inventory has an unknown shape")
-    return not rows, eligible_offers(rows, query, a100_pilot=a100_pilot)
+    return not rows, eligible_offers(rows, query, a100_pilot=a100_pilot, pilot_3060=pilot_3060)
 
 
 def offer_inventory() -> list[dict]:

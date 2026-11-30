@@ -34,18 +34,37 @@ API_TIMEOUT_SECONDS = 25  # probe.api_json's per-request timeout
 IMAGE_DOWNLOAD_RESERVE_GB = 16.0
 TRANSFER_UPLOAD_GB = 1.0
 LABEL_PREFIX = "cnot103-a100-"
+RTX3060_LABEL_PREFIX = "cnot103-rtx3060-"
+RTX3060_ACTIVE_RATE_CAP = 0.35
 STOPPED = {"stopped", "exited"}
 CALLBACK_STATUS = {
     b"pilot_signal": {
         b"ssh_unavailable", b"ssh_ready", b"stage_transfer_failed", b"stage_transferred",
         b"training_entered", b"remote_pilot_failed", b"epoch_and_resume_complete",
+        b"inputs_verified", b"cuda_verified", b"batch4_update", b"batch4_resume",
+        b"batch16_measured", b"search_replay_complete", b"failed_inputs", b"failed_cuda",
+        b"failed_train", b"failed_resume", b"failed_search", b"partial_deadline",
+        b"failed_batch16", b"batch16_incomplete", b"batch16_oom", b"checkpoint_parity_verified",
+    },
+    b"pilot_timing": {
+        f"batch{batch}_{band}".encode("ascii")
+        for batch in (4, 16)
+        for band in ("le_1s", "le_2s", "le_5s", "le_10s", "le_30s", "gt_30s")
+    },
+    b"pilot_peak": {
+        f"batch{batch}_gpu{gpu}_{band}".encode("ascii")
+        for batch in (4, 16)
+        for gpu in (0, 1)
+        for band in ("le_4gib", "le_8gib", "le_10gib", "le_11gib", "over_11gib", "unavailable")
     },
     b"pilot_update_band": {
         b"at_most_one_second", b"one_to_two_seconds", b"two_to_four_seconds", b"above_four_seconds",
+        b"four_to_eight_seconds", b"eight_to_sixteen_seconds", b"above_sixteen_seconds",
     },
     b"pilot_training_projection_10h": {b"within", b"above"},
     b"pilot_peak_vram_band": {
         b"under_16_gib", b"under_24_gib", b"under_32_gib", b"at_least_32_gib", b"unavailable",
+        b"under_8_gib", b"eight_to_ten_gib", b"ten_to_eleven_gib", b"eleven_to_twelve_gib", b"at_least_12_gib",
     },
 }
 
@@ -62,7 +81,8 @@ class Claim:
 
     @property
     def prefix(self) -> str:
-        return f"{LABEL_PREFIX}{hashlib.sha256(self.identity.encode()).hexdigest()[:12]}-"
+        family = RTX3060_LABEL_PREFIX if is_3060_pilot() else LABEL_PREFIX
+        return f"{family}{hashlib.sha256(self.identity.encode()).hexdigest()[:12]}-"
 
     def label(self, epoch: int) -> str:
         message = f"{self.identity}:{epoch}".encode()
@@ -97,8 +117,26 @@ class Quote:
         return self.active_hourly + self.reserve
 
 
+def is_3060_pilot() -> bool:
+    target = os.environ.get("CNOT_PILOT_TARGET", "a100")
+    if target not in {"a100", "rtx3060"}:
+        raise PilotError("unsupported_target")
+    return target == "rtx3060"
+
+
+def matches_hardware(row: dict) -> bool:
+    return base.is_2x3060(row) if is_3060_pilot() else base.is_8xa100_sxm4(row)
+
+
+def prior_spend_upper() -> float:
+    # Already-posted A100 and debug-node charges were below $1.50. A $2
+    # reserve also covers delayed billing after those three disks were deleted.
+    return 2.0 if is_3060_pilot() else 0.0
+
+
 def report(key: str, value: str) -> None:
-    print(f"a100_pilot_{key}={value}", flush=True)
+    family = "rtx3060" if is_3060_pilot() else "a100"
+    print(f"{family}_pilot_{key}={value}", flush=True)
 
 
 def claim() -> Claim:
@@ -140,7 +178,7 @@ def fresh_claim(owned: Claim) -> None:
     for row in rows:
         label = row.get("label")
         if owned.signed_deadline(label) is not None or (
-            isinstance(label, str) and label.startswith(LABEL_PREFIX)
+            isinstance(label, str) and label.startswith((LABEL_PREFIX, RTX3060_LABEL_PREFIX))
             and probe.observed_state(row) not in STOPPED
         ):
             raise PilotError("claim_conflict")
@@ -178,18 +216,28 @@ def quote_from(row: dict, download_gb: float) -> Quote | None:
 
 
 def quote_is_within_cap(quote: Quote) -> bool:
-    return base.budget_allows(0, quote.active_hourly, run_hours=1.0, reserve=quote.reserve)
+    return (
+        (not is_3060_pilot() or quote.active_hourly <= RTX3060_ACTIVE_RATE_CAP)
+        and base.budget_allows(prior_spend_upper(), quote.active_hourly, run_hours=1.0, reserve=quote.reserve)
+    )
 
 
 def select_fresh_offer(download_gb: float) -> Quote:
     # Use one fresh, storage-priced market snapshot as the source of the contractual ask.
     # A separate ID-filtered market search can suppress bundled asks that are still rentable.
-    empty, rows = base.offer_quote(a100_pilot=True)
+    if is_3060_pilot():
+        empty, rows = base.offer_quote(pilot_3060=True)
+    else:
+        empty, rows = base.offer_quote(a100_pilot=True)
     if empty:
         raise PilotError("market_empty")
     candidates = [quote for row in rows if (quote := quote_from(row, download_gb)) is not None]
     if not candidates:
         raise PilotError("offer_ineligible")
+    if is_3060_pilot():
+        candidates = [quote for quote in candidates if quote_is_within_cap(quote)]
+        if not candidates:
+            raise PilotError("budget_gate")
     candidate = min(candidates, key=lambda quote: (quote.projected_total, quote.active_hourly, quote.ask_id))
     if not quote_is_within_cap(candidate):
         raise PilotError("budget_gate")
@@ -237,7 +285,7 @@ def wait_running(owned: Claim, quote: Quote, expected_id: int | None, deadline: 
             if status == "running":
                 if time.monotonic() >= deadline:
                     break
-                if not base.is_8xa100_sxm4(row) or base.instance_id({"id": row.get("machine_id")}) != quote.machine_id:
+                if not matches_hardware(row) or base.instance_id({"id": row.get("machine_id")}) != quote.machine_id:
                     raise PilotError("target_hardware_mismatch")
                 try:
                     base.endpoint(row)
@@ -273,7 +321,10 @@ def running_rates(row: dict, quote: Quote) -> tuple[float, float]:
     active_upper = max(hourly, quote.active_hourly)
     storage_upper = max(storage, quote.storage_hourly)
     reserve = storage_upper * base.STOPPED_STORAGE_HOURS + quote.transfer_reserve
-    if not base.budget_allows(0, active_upper, run_hours=1.0, reserve=reserve):
+    if (
+        (is_3060_pilot() and active_upper > RTX3060_ACTIVE_RATE_CAP)
+        or not base.budget_allows(prior_spend_upper(), active_upper, run_hours=1.0, reserve=reserve)
+    ):
         raise PilotError("instance_budget_gate")
     return hourly, storage
 
@@ -390,7 +441,7 @@ def provision_and_run(
         if expected_id is None:
             raise PilotError("claim_identity_mismatch")
         verified = exact_contract(owned, expected_id, owned.label(epoch))
-        if probe.observed_state(verified) != "running" or not base.is_8xa100_sxm4(verified):
+        if probe.observed_state(verified) != "running" or not matches_hardware(verified):
             raise PilotError("target_hardware_mismatch")
         hourly, stopped_hourly = running_rates(verified, quote)
         host, port = base.endpoint(row)

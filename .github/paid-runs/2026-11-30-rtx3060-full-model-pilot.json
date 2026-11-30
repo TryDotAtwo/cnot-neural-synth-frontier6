@@ -1,0 +1,6 @@
+{
+  "machine": "2x RTX 3060 12 GB",
+  "rental_seconds": 3600,
+  "total_budget_usd": 20,
+  "operation": "training_resume_dev_replay"
+}
