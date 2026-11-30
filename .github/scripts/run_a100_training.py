@@ -42,6 +42,7 @@ DISABLED_ENV = (
 GPU_PROBE = """
 import json
 from pathlib import Path
+import time
 from uuid import UUID
 import torch
 from torch.cuda import nccl
@@ -56,8 +57,11 @@ for index in range(8):
     if ("A100" not in p.name or "MIG" in p.name or (p.major, p.minor) != (8, 0)
             or p.total_memory < 38 * (1 << 30)):
         raise RuntimeError("expected eight full A100s (40 or 80 GB)")
+    device_uuid = str(p.uuid)
+    if not device_uuid.startswith("GPU-"):
+        device_uuid = "GPU-" + str(UUID(bytes=bytes(p.uuid.bytes)))
     devices.append({"ordinal": index, "name": p.name, "total_memory": p.total_memory,
-                    "uuid": "GPU-" + str(UUID(bytes=bytes(p.uuid.bytes)))})
+                    "uuid": device_uuid})
 # Exercise the same single-process NCCL reduce and broadcast used by the trainer.
 tensors = [torch.full((1024,), i + 1., device=f"cuda:{i}") for i in range(8)]
 if not nccl.is_available(tensors):
@@ -68,7 +72,24 @@ for index, values in enumerate(tensors):
     torch.cuda.synchronize(index)
     if not bool((values == 36.).all().item()):
         raise RuntimeError("NCCL reduce/broadcast result is incorrect")
+del tensors
+# Measure the actual full-gradient exchange size; keep this outside training.
+buffers = [torch.zeros((136_421_807,), dtype=torch.float32, device=f"cuda:{i}") for i in range(8)]
+def exchange():
+    nccl.reduce(buffers)
+    nccl.broadcast(buffers)
+    for index in range(8):
+        torch.cuda.synchronize(index)
+exchange()
+measurements = []
+for _ in range(3):
+    start = time.monotonic()
+    exchange()
+    measurements.append(time.monotonic() - start)
+del buffers
+torch.cuda.empty_cache()
 print(json.dumps({"devices": devices, "nccl": nccl.version(), "torch": torch.__version__,
+                  "model_exchange_seconds": measurements,
                   "torch_lib": str(Path(torch.__file__).resolve().parent / "lib")}))
 """
 
@@ -310,49 +331,63 @@ def prepare_and_train(args: argparse.Namespace, runner: Runner, repo: Path) -> N
     }
     bind_contract(args.run_dir / "run-contract.json", contract, start > 0)
 
-    # torch-sys 0.22 chooses python/python3 from PATH independently of PYTHON.
-    python_dir = Path(sys.executable).parent
-    env["PATH"] = os.pathsep.join((str(python_dir), env.get("PATH", os.defpath)))
-    if (python_dir / "python").is_file():
-        env["VIRTUAL_ENV"] = sys.prefix
-        python_name = "python"
+    if args.prebuilt_bin_dir is None:
+        # torch-sys 0.22 chooses python/python3 from PATH independently of PYTHON.
+        python_dir = Path(sys.executable).parent
+        env["PATH"] = os.pathsep.join((str(python_dir), env.get("PATH", os.defpath)))
+        if (python_dir / "python").is_file():
+            env["VIRTUAL_ENV"] = sys.prefix
+            python_name = "python"
+        else:
+            env.pop("VIRTUAL_ENV", None)
+            python_name = "python3"
+        tch_python, _ = runner.run("torch_build_interpreter", [
+            python_name, "-c",
+            "import pathlib, torch; print(pathlib.Path(torch.__file__).resolve().parent / 'lib')",
+        ], max_seconds=30)
+        if tch_python.read_text().strip() != gpu["torch_lib"]:
+            raise LaunchError("torch-sys would import a different PyTorch")
+        nvcc = shutil.which(env.get("CUDACXX", "nvcc"), path=env.get("PATH"))
+        if nvcc is None:
+            raise LaunchError("nvcc is missing")
+        runner.run("nvcc_version", [nvcc, "--version"], max_seconds=30)
+        torch_lib = Path(gpu["torch_lib"])
+        cuda = Path(env.get("CUDAToolkit_ROOT") or env.get("CUDA_HOME") or Path(nvcc).resolve().parent.parent)
+        if not (torch_lib / "libtorch_cuda.so").is_file():
+            raise LaunchError("CUDA LibTorch is missing")
+        for key in ("LIBTORCH", "LIBTORCH_BYPASS_VERSION_CHECK", "CMAKE_CUDA_COMPILER"):
+            env.pop(key, None)
+        env.update({
+            "CARGO_TARGET_DIR": str(args.cargo_target_dir), "PYTHON": sys.executable,
+            "LIBTORCH_USE_PYTORCH": "1", "CNOT103_CUDA_ARCHITECTURES": "80",
+            "TORCH_CUDA_ARCH_LIST": "8.0", "CUDA_HOME": str(cuda),
+            "CUDAToolkit_ROOT": str(cuda), "CUDA_TOOLKIT_ROOT_DIR": str(cuda),
+            "CUDACXX": nvcc,
+            "LD_LIBRARY_PATH": os.pathsep.join(filter(None, (
+                str(torch_lib), str(cuda / "lib64"), env.get("LD_LIBRARY_PATH"),
+            ))),
+        })
     else:
-        env.pop("VIRTUAL_ENV", None)
-        python_name = "python3"
-    tch_python, _ = runner.run("torch_build_interpreter", [
-        python_name, "-c",
-        "import pathlib, torch; print(pathlib.Path(torch.__file__).resolve().parent / 'lib')",
-    ], max_seconds=30)
-    if tch_python.read_text().strip() != gpu["torch_lib"]:
-        raise LaunchError("torch-sys would import a different PyTorch")
-    nvcc = shutil.which(env.get("CUDACXX", "nvcc"), path=env.get("PATH"))
-    if nvcc is None:
-        raise LaunchError("nvcc is missing")
-    runner.run("nvcc_version", [nvcc, "--version"], max_seconds=30)
-    torch_lib = Path(gpu["torch_lib"])
-    cuda = Path(env.get("CUDAToolkit_ROOT") or env.get("CUDA_HOME") or Path(nvcc).resolve().parent.parent)
-    if not (torch_lib / "libtorch_cuda.so").is_file():
-        raise LaunchError("CUDA LibTorch is missing")
-    for key in ("LIBTORCH", "LIBTORCH_BYPASS_VERSION_CHECK", "CMAKE_CUDA_COMPILER"):
-        env.pop(key, None)
-    env.update({
-        "CARGO_TARGET_DIR": str(args.cargo_target_dir), "PYTHON": sys.executable,
-        "LIBTORCH_USE_PYTORCH": "1", "CNOT103_CUDA_ARCHITECTURES": "80",
-        "TORCH_CUDA_ARCH_LIST": "8.0", "CUDA_HOME": str(cuda),
-        "CUDAToolkit_ROOT": str(cuda), "CUDA_TOOLKIT_ROOT_DIR": str(cuda),
-        "CUDACXX": nvcc,
-        "LD_LIBRARY_PATH": os.pathsep.join(filter(None, (
-            str(torch_lib), str(cuda / "lib64"), env.get("LD_LIBRARY_PATH"),
-        ))),
-    })
+        torch_lib = Path(gpu["torch_lib"])
+        cuda_lib = Path(env.get("CUDA_HOME", "/usr/local/cuda")) / "lib64"
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (
+            str(torch_lib), str(cuda_lib), env.get("LD_LIBRARY_PATH"),
+        )))
 
-    # Use Cargo's own source/feature dependency tracking, even on a warm target.
-    build = ["cargo", "build", "--release", "--locked", "--features", "cuda",
-             "--manifest-path", repo / "native/Cargo.toml"]
-    for name in BUILD_BINS:
-        build.extend(("--bin", name))
-    runner.run("build_sm80", build)
-    release = args.cargo_target_dir / "release"
+    # The hosted pilot binds the release binaries when it verifies the staged bundle.
+    if args.prebuilt_bin_dir is None:
+        # Use Cargo's own tracking for source builds, including warm targets.
+        build = ["cargo", "build", "--release", "--locked", "--features", "cuda",
+                 "--manifest-path", repo / "native/Cargo.toml"]
+        for name in BUILD_BINS:
+            build.extend(("--bin", name))
+        runner.run("build_sm80", build)
+        release = args.cargo_target_dir / "release"
+    else:
+        release = args.prebuilt_bin_dir
+        if any(not (release / name).is_file() or not os.access(release / name, os.X_OK)
+               for name in BUILD_BINS):
+            raise LaunchError("staged release binaries are missing or not executable")
     runner.run("dataset_validation", [
         release / "cnot103-validate-data", args.dataset, args.dataset_sha256,
     ])
@@ -399,7 +434,6 @@ def prepare_and_train(args: argparse.Namespace, runner: Runner, repo: Path) -> N
             full_run_checkpoints = (remaining + CHECKPOINT_INTERVAL - 1) // CHECKPOINT_INTERVAL
             result["projected_training_seconds"] = (
                 setup_seconds + pilot["wall_seconds"] + resume["wall_seconds"]
-                + resume["setup_and_finalize_seconds"]
                 + remaining * pilot["update_seconds"] / PILOT
                 + full_run_checkpoints * max(pilot["checkpoint_seconds"], resume["checkpoint_seconds"])
             )
@@ -415,7 +449,9 @@ def main() -> int:
     parser.add_argument("--profile", required=True, type=Path)
     parser.add_argument("--profile-sha256", required=True)
     parser.add_argument("--run-dir", required=True, type=Path)
-    parser.add_argument("--cargo-target-dir", type=Path)
+    binaries = parser.add_mutually_exclusive_group()
+    binaries.add_argument("--cargo-target-dir", type=Path)
+    binaries.add_argument("--prebuilt-bin-dir", type=Path)
     parser.add_argument("--time-limit-seconds", required=True, type=int)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
@@ -430,6 +466,8 @@ def main() -> int:
     args.profile = args.profile.resolve()
     args.run_dir = args.run_dir.resolve()
     args.cargo_target_dir = (args.cargo_target_dir or args.run_dir / "cargo-target").resolve()
+    if args.prebuilt_bin_dir is not None:
+        args.prebuilt_bin_dir = args.prebuilt_bin_dir.resolve()
     if any(path.is_relative_to(repo) for path in (args.run_dir, args.cargo_target_dir)):
         parser.error("keep run output and the Cargo target outside the source checkout")
     os.umask(0o077)

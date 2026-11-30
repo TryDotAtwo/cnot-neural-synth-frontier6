@@ -1,0 +1,6 @@
+{
+  "machine": "8x A100 SXM4",
+  "rental_seconds": 3600,
+  "incremental_budget_usd": 20,
+  "operation": "one_pilot"
+}

@@ -1,0 +1,104 @@
+name: CNOT one-hour eight-A100 pilot
+run-name: CNOT one-hour 8× A100 SXM4 pilot
+
+on:
+  push:
+    branches:
+      - codex/full-feature-train-workflow
+    paths:
+      - '.github/paid-runs/2026-11-30-a100-hour-pilot.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cnot103-existing-2x3060-target
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'TryDotAtwo/cnot-neural-synth-frontier6' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      create_claim_ready: ${{ steps.claim.outputs.create_claim_ready }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Verify the one-hour authorization marker
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          marker = json.loads(Path(".github/paid-runs/2026-11-30-a100-hour-pilot.json").read_text())
+          assert marker == {
+              "machine": "8x A100 SXM4", "rental_seconds": 3600,
+              "incremental_budget_usd": 20, "operation": "one_pilot",
+          }
+          PY
+      - id: claim
+        name: Check that the exact per-run Vast claim is new
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+        run: python3 .github/scripts/vast_a100_pilot.py prepare
+
+  pilot:
+    needs: prepare
+    if: needs.prepare.outputs.create_claim_ready == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            .github
+            native
+          persist-credentials: false
+      - name: Check one-hour pilot source and workflow scripts
+        run: |
+          python3 -m unittest discover -s .github/scripts -p test_run_a100_training.py
+          bash -n .github/scripts/stage_a100_pilot.sh .github/scripts/run_vast_a100_stage.sh
+          PYTHONPATH=.github/scripts python3 - <<'PY'
+          from vast_a100_pilot import Claim, Quote, quote_is_within_cap
+          claim = Claim("fixture-key", "source", "fixture-attempt")
+          label = claim.label(1800000000)
+          assert claim.signed_deadline(label) == 1800000000
+          assert claim.signed_deadline(label[:-1]) is None
+          assert quote_is_within_cap(Quote(1, 2, 19.50, 0, 0.25, 1))
+          assert not quote_is_within_cap(Quote(1, 2, 20, 0, 0.25, 1))
+          PY
+      - name: Pin the already published holdout bytes
+        run: python3 .github/scripts/fetch_public_holdout.py --discover-current-pin
+      - name: Rebuild sealed data and stage release SM80 binaries before renting
+        timeout-minutes: 155
+        run: bash .github/scripts/stage_a100_pilot.sh "$RUNNER_TEMP/cnot103-a100-stage"
+      - name: Rent once, run the pilot for the remaining hour, and verify stop
+        timeout-minutes: 71
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          CNOT_A100_CREATE_CLAIM_READY: ${{ needs.prepare.outputs.create_claim_ready }}
+          CNOT_A100_STAGE_DIR: ${{ runner.temp }}/cnot103-a100-stage
+        run: python3 .github/scripts/vast_a100_pilot.py run -- bash .github/scripts/run_vast_a100_stage.sh
+
+  finalize:
+    needs: [prepare, pilot]
+    if: always() && github.repository == 'TryDotAtwo/cnot-neural-synth-frontier6' && github.run_attempt == 1 && needs.prepare.outputs.create_claim_ready == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          sparse-checkout: .github
+          persist-credentials: false
+      - name: Reconcile and verify the state of this run's exact Vast instance
+        env:
+          VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
+          CNOT_A100_CREATE_CLAIM_READY: ${{ needs.prepare.outputs.create_claim_ready }}
+        run: python3 .github/scripts/vast_a100_pilot.py finalize
