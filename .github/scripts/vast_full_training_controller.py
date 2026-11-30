@@ -692,6 +692,8 @@ def _other_project_reserve(
     rows: object,
     exclude_id: int | None,
     active_hours: object,
+    *,
+    storage_hours: float = STORAGE_HOURS,
 ) -> float | None:
     if not isinstance(rows, list):
         return None
@@ -713,7 +715,7 @@ def _other_project_reserve(
             continue
         if ident is not None and ident == exclude_id:
             continue
-        storage_tail = _storage_reserve_for_row(row)
+        storage_tail = _storage_reserve_for_row(row, storage_hours)
         if storage_tail is None:
             return None
         state = base.probe.observed_state(row)
@@ -733,7 +735,7 @@ def classify_new_rental_budget(
     rows: object,
     spent: object,
     active_hours: object = ACTIVE_HOURS,
-    *, a100_pilot: bool = False,
+    *, a100_pilot: bool = False, retain_new_disk: bool = True,
 ) -> str:
     """Classify an exact read-only quote without exposing prices or offer IDs."""
     if not isinstance(offers, list) or not isinstance(rows, list):
@@ -742,7 +744,13 @@ def classify_new_rental_budget(
         return "no_eligible_offer"
     spend_value = _finite(spent)
     active = _finite(active_hours)
-    extra = _other_project_reserve(rows, exclude_id=None, active_hours=active)
+    if active is None or active < 0:
+        return "inputs_unknown"
+    storage_hours = STORAGE_HOURS if retain_new_disk else 0.0
+    extra = _other_project_reserve(
+        rows, exclude_id=None, active_hours=active,
+        storage_hours=STORAGE_HOURS if retain_new_disk else active,
+    )
     if (
         spend_value is None or spend_value < 0 or active is None or active < 0
         or extra is None or extra < 0
@@ -771,6 +779,7 @@ def classify_new_rental_budget(
             rate,
             storage_hourly,
             active_hours=reserved_active,
+            storage_hours=storage_hours,
             extra_storage_reserve=extra,
         ):
             return "within_cap"
@@ -779,6 +788,7 @@ def classify_new_rental_budget(
             rate,
             storage_hourly,
             active_hours=reserved_active,
+            storage_hours=storage_hours,
             extra_storage_reserve=extra,
         ):
             fits_without_prior_spend = True
@@ -1618,6 +1628,13 @@ def quote_check(*, a100_pilot: bool = False) -> int:
                 outcome = "within_cap"
             else:
                 outcome = "negative_classification"
+        if a100_pilot:
+            temporary = classify_new_rental_budget(
+                offers, rows, spend, active_hours=1.0,
+                a100_pilot=True, retain_new_disk=False,
+            )
+            print(f"hour_ends_without_disk_retention={temporary}")
+            print("project_prior_charges_at_cap=" + ("yes" if spend >= BUDGET_CAP else "no"))
     except base.TransportFailure:
         outcome = "transport_error"
     except base.probe.ApiFailure as exc:

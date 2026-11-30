@@ -681,6 +681,21 @@ class NewRentalBudgetDiagnosisTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_one_hour_quote_can_exclude_retention_of_the_new_disk(self):
+        offer = self.offer(
+            gpu_name="A100 SXM4", num_gpus=8, dph_total=5.0, storage_cost=0.1,
+            _quote_min_duration_seconds=controller.base.A100_PILOT_DURATION_SECONDS,
+        )
+        common = {"spent": 14.5, "active_hours": 1.0, "a100_pilot": True}
+        self.assertEqual(
+            controller.classify_new_rental_budget([offer], [], **common),
+            "insufficient_remaining_budget",
+        )
+        self.assertEqual(
+            controller.classify_new_rental_budget([offer], [], retain_new_disk=False, **common),
+            "within_cap",
+        )
+
     def test_quote_check_separates_negative_full_projection_from_pilot(self):
         import io
         from contextlib import redirect_stdout
