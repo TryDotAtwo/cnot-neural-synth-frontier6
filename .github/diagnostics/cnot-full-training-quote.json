@@ -1,5 +1,5 @@
 {
-  "purpose": "one read-only 2x3060 quote after exact 64 GiB pricing fix",
-  "source_sha": "8946c77f32824f3a76bc3a400d24e574491f5cec",
-  "revision": 1
+  "purpose": "Check 8x RTX 3060 availability for a training-speed pilot without changing any resource",
+  "hardware": "8x3060",
+  "revision": 2
 }

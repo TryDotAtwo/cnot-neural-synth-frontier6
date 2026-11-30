@@ -11,7 +11,7 @@ import re
 import sys
 from datetime import datetime, timezone
 
-from vast_probe_existing_2x3060 import OWNED_INSTANCE_IDS
+from vast_probe_existing_2x3060 import OWNED_INSTANCE_IDS, ApiFailure, api_json, is_project_owned, observed_state
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -138,6 +138,71 @@ def inventory() -> tuple[str, str]:
         return project_status, "other_instances_attached"
     return project_status, "detached_volumes_present"
 
+def is_eight_rtx3060(row: dict) -> bool:
+    name = re.sub(r"[\s_]+", "", str(row.get("gpu_name") or "")).casefold()
+    count = row.get("num_gpus", row.get("gpu_count"))
+    return name in {"rtx3060", "geforcertx3060", "nvidiageforcertx3060"} and type(count) is int and count == 8
+
+
+def eight_gpu_preflight() -> int:
+    """Check the account and market. Neither request changes any Vast resource."""
+    checked = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    api_key = os.environ.get("VAST_API_KEY", "")
+    inventory_status = market_status = "configuration_missing"
+    if api_key:
+        inventory_status = market_status = "query_failed"
+        try:
+            payload = api_json(api_key, "/instances/")
+            rows = payload if isinstance(payload, list) else payload.get("instances") if isinstance(payload, dict) else None
+            if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+                matches = [row for row in rows if is_eight_rtx3060(row)]
+                if any(is_project_owned(row) and observed_state(row) == "running" for row in matches):
+                    inventory_status = "project_target_running"
+                elif any(is_project_owned(row) for row in matches):
+                    inventory_status = "project_target_not_running"
+                elif matches:
+                    inventory_status = "account_target_other_owner"
+                else:
+                    inventory_status = "none"
+        except ApiFailure:
+            pass
+
+        try:
+            # Vast's POST /bundles searches offers and makes no reservation.
+            payload = api_json(api_key, "/bundles", "POST", {
+                "limit": 20,
+                "type": "on-demand",
+                "rentable": {"eq": True},
+                "rented": {"eq": False},
+                "gpu_name": {"eq": "RTX_3060"},
+                "num_gpus": {"eq": 8},
+                "gpu_ram": {"gte": 12_000},
+                "allocated_storage": 64,
+            })
+            rows = payload if isinstance(payload, list) else payload.get("offers", payload.get("results")) if isinstance(payload, dict) else None
+            if isinstance(rows, list):
+                if not rows:
+                    market_status = "none"
+                elif any(
+                    isinstance(row, dict)
+                    and is_eight_rtx3060(row)
+                    and type(row.get("gpu_ram")) in {int, float}
+                    and row["gpu_ram"] >= 12_000
+                    for row in rows
+                ):
+                    market_status = "matching_offer_found"
+                else:
+                    market_status = "offer_unverified"
+        except ApiFailure:
+            pass
+
+    print(f"checked_at_utc={checked}")
+    print(f"vast_8x3060_inventory={inventory_status}")
+    print(f"vast_8x3060_market={market_status}")
+    failures = {"configuration_missing", "query_failed", "offer_unverified"}
+    return int(inventory_status in failures or market_status in failures)
+
+
 def main() -> int:
     checked = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     try:
@@ -151,4 +216,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(eight_gpu_preflight() if sys.argv[1:] == ["--8x3060-quote"] else main())
