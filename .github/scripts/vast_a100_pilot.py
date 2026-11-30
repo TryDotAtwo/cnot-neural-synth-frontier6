@@ -160,7 +160,7 @@ def prepare(owned: Claim) -> int:
 def quote_from(row: dict, download_gb: float) -> Quote | None:
     if row.get("is_bid") not in (False, 0):
         return None
-    ask_id = base.instance_id({"id": row.get("ask_id") or row.get("ask_contract_id") or row.get("id")})
+    ask_id = base.instance_id({"id": row.get("id")})
     machine_id = base.instance_id({"id": row.get("machine_id")})
     active = base.finite_number(row.get("dph_total"))
     storage = base.offer_storage_after_stop_reserve(
@@ -181,7 +181,9 @@ def quote_is_within_cap(quote: Quote) -> bool:
     return base.budget_allows(0, quote.active_hourly, run_hours=1.0, reserve=quote.reserve)
 
 
-def select_and_requote(owned: Claim, download_gb: float) -> Quote:
+def select_fresh_offer(download_gb: float) -> Quote:
+    # Use one fresh, storage-priced market snapshot as the source of the contractual ask.
+    # A separate ID-filtered market search can suppress bundled asks that are still rentable.
     empty, rows = base.offer_quote(a100_pilot=True)
     if empty:
         raise PilotError("market_empty")
@@ -191,24 +193,7 @@ def select_and_requote(owned: Claim, download_gb: float) -> Quote:
     candidate = min(candidates, key=lambda quote: (quote.projected_total, quote.active_hourly, quote.ask_id))
     if not quote_is_within_cap(candidate):
         raise PilotError("budget_gate")
-    query = base.offer_search_payload(a100_pilot=True)
-    # Reprice only the chosen contractual ask and the exact allocation immediately before create.
-    response = probe.api_json(owned.key, "/bundles/", "POST", {
-        "type": "on-demand",
-        "id": {"eq": candidate.ask_id},
-        "allocated_storage": base.DISK_GB,
-        "limit": 2,
-    })
-    raw_rows = response if isinstance(response, list) else (
-        response.get("offers", response.get("results")) if isinstance(response, dict) else None
-    )
-    exact_rows = base.eligible_offers(raw_rows, query, a100_pilot=True)
-    exact = quote_from(exact_rows[0], download_gb) if len(exact_rows) == 1 else None
-    if exact is None or (exact.ask_id, exact.machine_id) != (candidate.ask_id, candidate.machine_id):
-        raise PilotError("exact_offer_unavailable")
-    if not quote_is_within_cap(exact):
-        raise PilotError("budget_gate")
-    return exact
+    return candidate
 
 
 def create(owned: Claim, quote: Quote, epoch: int) -> int | None:
@@ -380,7 +365,7 @@ def run(owned: Claim, argv: list[str]) -> int:
     with tempfile.TemporaryDirectory(prefix="cnot-a100-ssh-") as scratch:
         key, public_key = ssh_key(pathlib.Path(scratch))
         fresh_claim(owned)
-        quote = select_and_requote(owned, download_gb)
+        quote = select_fresh_offer(download_gb)
         report("budget", "quoted_within_cap")
         return provision_and_run(owned, quote, argv, key, public_key)
 

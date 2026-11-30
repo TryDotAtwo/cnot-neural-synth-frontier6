@@ -63,7 +63,8 @@ jobs:
       - name: Check one-hour pilot source and workflow scripts
         run: |
           python3 -m unittest discover -s .github/scripts -p test_run_a100_training.py
-          bash -n .github/scripts/stage_a100_pilot.sh .github/scripts/run_vast_a100_stage.sh
+          bash -n .github/scripts/stage_a100_pilot.sh
+          bash -n .github/scripts/run_vast_a100_stage.sh
           PYTHONPATH=.github/scripts python3 - <<'PY'
           from vast_a100_pilot import Claim, Quote, quote_is_within_cap
           claim = Claim("fixture-key", "source", "fixture-attempt")
