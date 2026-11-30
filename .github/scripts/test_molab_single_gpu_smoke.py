@@ -246,6 +246,9 @@ class MolabSingleGpuSmokeTests(unittest.TestCase):
 
     def test_native_trainer_build_uses_pinned_single_binary_command(self):
         build_log_dir = self.root / "native-build-logs"
+        manifest = self.repo / "native" / "Cargo.toml"
+        manifest.parent.mkdir(exist_ok=True)
+        manifest.write_text("[package]\nname = \"mock-native-trainer\"\nversion = \"0.0.0\"\n", encoding="utf-8")
         metadata = json.dumps({"target_directory": str(self.target_dir)})
 
         def fake_run(command, **_kwargs):
