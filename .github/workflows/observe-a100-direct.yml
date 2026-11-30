@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   observe:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 3
     env:
       VAST_API_KEY: ${{ secrets.VAST_API_KEY }}
     steps:
@@ -84,7 +84,7 @@ jobs:
               if math.isfinite(forecast) and forecast > 0: print('training_10h='+('within' if forecast<=36000 else 'above'), flush=True)
               print('peak_vram='+('unavailable' if memory is None else 'le_16gib' if memory <= 16384 else 'le_24gib' if memory <= 24576 else 'le_32gib' if memory <= 32768 else 'gt_32gib'), flush=True)
           last = None
-          end = min(deadline, time.time() + 2000)
+          end = min(deadline, time.time() + 40)
           while time.time() < end:
               try:
                   r = live()
@@ -106,7 +106,7 @@ jobs:
                   if last != ('probe_failed',):
                       print('probe_status=unavailable', flush=True)
                       last = ('probe_failed',)
-              time.sleep(35)
+              time.sleep(12)
           else:
               print('probe_status=deadline', flush=True)
           PY
