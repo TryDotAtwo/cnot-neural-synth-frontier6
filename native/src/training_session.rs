@@ -44,6 +44,13 @@ pub struct TrainingSessionReport {
     pub end_progress: Progress,
     pub last_step: StepOutcome,
     pub final_checkpoint: CheckpointManifest,
+    pub(crate) timing: TrainingSessionTiming,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TrainingSessionTiming {
+    pub update_seconds: f64,
+    pub checkpoint_seconds: f64,
 }
 
 /// Borrowed inputs shared by a resumable training session.
@@ -71,6 +78,7 @@ pub struct FullGraphTrainingSession<'a> {
     store: &'a CheckpointStore,
     admission: Option<&'a dyn StateAdmission>,
     config: TrainingSessionConfig,
+    require_all_updates: bool,
 }
 
 #[cfg(feature = "cuda")]

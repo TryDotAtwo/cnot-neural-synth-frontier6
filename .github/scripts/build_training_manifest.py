@@ -251,6 +251,7 @@ def _validate_run_inputs(
     resume: object,
     attempts: object,
     target_attempts: object,
+    checkpoint_every_attempts: object,
 ) -> None:
     if not isinstance(dataset_path, str) or not dataset_path or "\x00" in dataset_path:
         raise ValueError("dataset path")
@@ -264,8 +265,10 @@ def _validate_run_inputs(
         raise ValueError("target attempts")
     if type(attempts) is not int or not 1 <= attempts <= target_attempts:
         raise ValueError("invocation attempts")
-    checkpoint_count = (target_attempts + CHECKPOINT_EVERY - 1) // CHECKPOINT_EVERY
-    if checkpoint_count > 10:
+    if type(checkpoint_every_attempts) is not int or checkpoint_every_attempts <= 0:
+        raise ValueError("checkpoint interval")
+    checkpoint_count = (target_attempts + checkpoint_every_attempts - 1) // checkpoint_every_attempts
+    if checkpoint_count > (10 if checkpoint_every_attempts == CHECKPOINT_EVERY else 16):
         raise ValueError("checkpoint storage bound")
 
 
@@ -280,6 +283,9 @@ def build_manifest(
     target_attempts: int = DEFAULT_TARGET_ATTEMPTS,
     gpu_count: int = 2,
     batch_size: int | None = None,
+    checkpoint_every_attempts: int = CHECKPOINT_EVERY,
+    prevalidated_device_closure_audit: bool = False,
+    require_all_updates: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if type(gpu_count) is not int or not 1 <= gpu_count <= MAX_CUDA_DEVICES:
         raise ValueError("GPU count must be between one and eight")
@@ -289,8 +295,11 @@ def build_manifest(
         raise ValueError("batch size must be at least the GPU count")
     contexts = validate_profile(profile)
     _validate_run_inputs(
-        dataset_path, dataset_sha256, checkpoint_dir, resume, attempts, target_attempts
+        dataset_path, dataset_sha256, checkpoint_dir, resume, attempts, target_attempts,
+        checkpoint_every_attempts,
     )
+    if type(prevalidated_device_closure_audit) is not bool or type(require_all_updates) is not bool:
+        raise ValueError("training execution flags")
     manifest: dict[str, Any] = {
         "schema": RUN_SCHEMA,
         "dataset": {"path": dataset_path, "sha256": dataset_sha256},
@@ -303,7 +312,7 @@ def build_manifest(
             "attempts": attempts,
             "target_attempts": target_attempts,
             "batch_size": batch_size,
-            "checkpoint_every_attempts": CHECKPOINT_EVERY,
+            "checkpoint_every_attempts": checkpoint_every_attempts,
         },
         "feature_policy": {
             "schema_id": FEATURE_SCHEMA,
@@ -331,12 +340,14 @@ def build_manifest(
             "share_training_wire_projections_min_width": 8,
             "cache_root_f08": True,
             "sequential_batch_gradients": True,
-            "prevalidated_device_closure_audit": False,
+            "prevalidated_device_closure_audit": prevalidated_device_closure_audit,
             "teacher_temperature": 4.0,
         },
         "alphabets": [_all_to_all_alphabet(n) for n in WIDTHS],
         "feature_contexts": contexts,
     }
+    if require_all_updates:
+        manifest["training"]["require_all_updates"] = True
     manifest_bytes = (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode("utf-8")
     provenance = {
         "schema": "cnot103_training_manifest_provenance_v1",
@@ -487,6 +498,9 @@ def main() -> int:
     parser.add_argument("--target-attempts", type=int, default=DEFAULT_TARGET_ATTEMPTS)
     parser.add_argument("--gpu-count", type=int, choices=range(1, MAX_CUDA_DEVICES + 1), default=2)
     parser.add_argument("--batch-size", type=int, help="Global batch size (default: 64 on eight GPUs, otherwise max(4, GPU count))")
+    parser.add_argument("--checkpoint-every-attempts", type=int, default=CHECKPOINT_EVERY)
+    parser.add_argument("--prevalidated-device-closure-audit", action="store_true")
+    parser.add_argument("--require-all-updates", action="store_true")
     parser.add_argument("--output", required=True)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--self-test", action="store_true")
@@ -537,6 +551,9 @@ def main() -> int:
             args.target_attempts,
             args.gpu_count,
             args.batch_size,
+            args.checkpoint_every_attempts,
+            args.prevalidated_device_closure_audit,
+            args.require_all_updates,
         )
         output_path = pathlib.Path(args.output)
         provenance_path = output_path.with_suffix(output_path.suffix + ".provenance.json")

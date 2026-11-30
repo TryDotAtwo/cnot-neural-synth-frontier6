@@ -21,6 +21,7 @@ impl<'a> FullGraphTrainingSession<'a> {
         let start_progress = self.trainer.progress();
         let mut last_step = None;
         let mut final_checkpoint = None;
+        let mut timing = super::TrainingSessionTiming::default();
         {
             let mut runner = FullGraphObjectiveRunner::new(
                 self.objective,
@@ -32,13 +33,20 @@ impl<'a> FullGraphTrainingSession<'a> {
             )
             .map_err(TchTrainingError::Objective)?;
             for attempt in 1..=attempts {
+                let started = std::time::Instant::now();
                 let outcome = self
                     .trainer
                     .step_with_objective(self.config.batch_size, &mut runner)?;
+                timing.update_seconds += started.elapsed().as_secs_f64();
+                if self.require_all_updates && !outcome.accepted {
+                    return Err(TchTrainingError::Invalid("training update was not accepted"));
+                }
                 last_step = Some(outcome);
                 if attempt % self.config.checkpoint_every_attempts == 0 || attempt == attempts {
+                    let started = std::time::Instant::now();
                     final_checkpoint =
                         Some(runner.save_checkpoint(self.trainer, self.store, false)?);
+                    timing.checkpoint_seconds += started.elapsed().as_secs_f64();
                 }
             }
         }
@@ -61,6 +69,7 @@ impl<'a> FullGraphTrainingSession<'a> {
             end_progress,
             last_step,
             final_checkpoint,
+            timing,
         })
     }
 

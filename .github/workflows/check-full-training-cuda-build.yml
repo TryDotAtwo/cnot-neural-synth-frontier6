@@ -97,8 +97,8 @@ jobs:
             --env RUSTUP_HOME=/root/.rustup \
             --env PATH=/root/.cargo/bin:/opt/conda/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             --env CARGO_TARGET_DIR=/runner_temp/cnot103-cuda-target \
-            --env CNOT103_CUDA_ARCHITECTURES=86 \
-            --env TORCH_CUDA_ARCH_LIST=8.6 \
+            --env 'CNOT103_CUDA_ARCHITECTURES=80;86' \
+            --env 'TORCH_CUDA_ARCH_LIST=8.0;8.6' \
             --env CUDA_HOME=/usr/local/cuda \
             --env LIBTORCH_USE_PYTORCH=1 \
             "$image" bash -euc '

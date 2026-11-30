@@ -44,7 +44,12 @@ impl<'a> FullGraphTrainingSession<'a> {
             store,
             admission,
             config,
+            require_all_updates: false,
         })
+    }
+
+    pub(crate) fn require_all_updates(&mut self, required: bool) {
+        self.require_all_updates = required;
     }
 
     /// Restore model, optimizer, sampler, objective exposures, and caller-owned

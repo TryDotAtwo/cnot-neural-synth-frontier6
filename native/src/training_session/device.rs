@@ -31,16 +31,25 @@ impl FullGraphTrainingSession<'_> {
         })
         .map_err(TchTrainingError::Objective)?;
         let mut remaining = attempts;
+        let mut timing = super::TrainingSessionTiming::default();
         loop {
             let count = remaining.min(self.config.checkpoint_every_attempts);
+            let before = self.trainer.progress();
+            let started = std::time::Instant::now();
             let last_step = crate::stage_profile::measure("interval_bookkeeping", || {
                 runner.run_interval(self.trainer, count, self.config.batch_size)
             })?;
+            timing.update_seconds += started.elapsed().as_secs_f64();
+            if self.require_all_updates && self.trainer.progress().accepted - before.accepted != count {
+                return Err(TchTrainingError::Invalid("training interval did not accept every update"));
+            }
+            let started = std::time::Instant::now();
             let final_checkpoint = crate::stage_profile::measure("checkpoint_write", || {
                 runner
                     .source
                     .save_checkpoint(self.trainer, self.store, false)
             })?;
+            timing.checkpoint_seconds += started.elapsed().as_secs_f64();
             remaining -= count;
             if remaining == 0 {
                 return Ok(TrainingSessionReport {
@@ -48,6 +57,7 @@ impl FullGraphTrainingSession<'_> {
                     end_progress: self.trainer.progress(),
                     last_step,
                     final_checkpoint,
+                    timing,
                 });
             }
         }
@@ -82,16 +92,25 @@ impl FullGraphTrainingSession<'_> {
         })
         .map_err(TchTrainingError::Objective)?;
         let mut remaining = attempts;
+        let mut timing = super::TrainingSessionTiming::default();
         loop {
             let count = remaining.min(self.config.checkpoint_every_attempts);
+            let before = self.trainer.progress();
+            let started = std::time::Instant::now();
             let last_step = crate::stage_profile::measure("interval_bookkeeping", || {
                 runner.run_interval(self.trainer, count, self.config.batch_size)
             })?;
+            timing.update_seconds += started.elapsed().as_secs_f64();
+            if self.require_all_updates && self.trainer.progress().accepted - before.accepted != count {
+                return Err(TchTrainingError::Invalid("training interval did not accept every update"));
+            }
+            let started = std::time::Instant::now();
             let final_checkpoint = crate::stage_profile::measure("checkpoint_write", || {
                 runner
                     .source
                     .save_checkpoint(self.trainer, self.store, false)
             })?;
+            timing.checkpoint_seconds += started.elapsed().as_secs_f64();
             remaining -= count;
             if remaining == 0 {
                 return Ok(TrainingSessionReport {
@@ -99,6 +118,7 @@ impl FullGraphTrainingSession<'_> {
                     end_progress: self.trainer.progress(),
                     last_step,
                     final_checkpoint,
+                    timing,
                 });
             }
         }

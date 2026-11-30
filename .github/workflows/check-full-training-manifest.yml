@@ -92,6 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m unittest discover -s .github/scripts -p 'test_build_training_manifest.py' -v
+          python3 -m unittest discover -s .github/scripts -p 'test_run_a100_training.py' -v
           python3 -m unittest discover -s .github/scripts -p 'test_full_training_controller.py' -v
           python3 -m unittest discover -s .github/scripts -p 'test_vast_rent_rebuild_dataset.py' -v
           python3 -m unittest discover -s .github/scripts -p 'test_full_training_supervisor.py' -v

@@ -133,6 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --features torch --lib bellman::audit::tests:: -- --nocapture
+          cargo test --locked --features torch --lib objective::training::closure_audit_tests::
 
       - name: Verify the 102-feature and missing-status model input ABI
         id: model_input_contract

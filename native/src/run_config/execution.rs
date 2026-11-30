@@ -190,6 +190,7 @@ pub fn execute_benchmark_manifest(path: &Path) -> Result<Value, String> {
 }
 
 pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
+    let started = Instant::now();
     let profile = crate::stage_profile::Session::start();
     profile.check_chunk_probe()?;
     let raw = fs::read(path)
@@ -272,6 +273,7 @@ pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
                     .map_err(|e| format!("new training session failed: {e}"))
             }
         })?;
+        session.require_all_updates(manifest.training.require_all_updates);
         let attempts = manifest.training.attempts_for_progress(session.progress().attempted)?;
         if attempts == 0 {
             return Err("absolute target attempt count is already complete".into());
@@ -319,6 +321,9 @@ pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
         "last_step": { "accepted": report.last_step.accepted, "loss": loss },
         "exposure_audit": audit_json(audit),
         "checkpoint": report.final_checkpoint,
+        "update_seconds": report.timing.update_seconds,
+        "checkpoint_seconds": report.timing.checkpoint_seconds,
+        "total_seconds": started.elapsed().as_secs_f64(),
     }))
 }
 

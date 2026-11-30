@@ -61,6 +61,8 @@ pub(super) struct TrainingSpec {
     pub(super) target_attempts: Option<u64>,
     pub(super) batch_size: usize,
     pub(super) checkpoint_every_attempts: u64,
+    #[serde(default)]
+    pub(super) require_all_updates: bool,
 }
 
 impl RunManifest {
