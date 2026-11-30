@@ -378,7 +378,7 @@ def is_8xa100_sxm4(row: dict) -> bool:
     )
 
 
-def offer_quote(*, a100_pilot: bool = False) -> tuple[bool, list[dict]]:
+def offer_quote(*, a100_pilot: bool = False, interruptible: bool = False) -> tuple[bool, list[dict]]:
     """Return whether the raw market is empty and its eligible offers."""
     query = offer_search_payload(a100_pilot=a100_pilot)
     # Vast's offer search is a read-only POST. allocated_storage is a top-level
@@ -388,7 +388,9 @@ def offer_quote(*, a100_pilot: bool = False) -> tuple[bool, list[dict]]:
         # Check the market before applying the training-specific host requirements.
         market_filters = {"limit", "type", "rentable", "gpu_name", "num_gpus", "allocated_storage"}
         request = {key: value for key, value in query.items() if key in market_filters}
-        request["order"] = [["dph_total", "asc"]]
+        request["order"] = [["min_bid" if interruptible else "dph_total", "asc"]]
+        if interruptible:
+            request["type"] = "bid"
     payload = probe.api_json(api_key(), "/bundles/" if a100_pilot else "/bundles", "POST", request)
     rows = payload if isinstance(payload, list) else (
         payload.get("offers", payload.get("results"))

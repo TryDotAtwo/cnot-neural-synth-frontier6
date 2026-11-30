@@ -1635,6 +1635,22 @@ def quote_check(*, a100_pilot: bool = False) -> int:
             )
             print(f"hour_ends_without_disk_retention={temporary}")
             print("project_prior_charges_at_cap=" + ("yes" if spend >= BUDGET_CAP else "no"))
+            if temporary != "within_cap":
+                try:
+                    _, spot_offers = base.offer_quote(a100_pilot=True, interruptible=True)
+                    spot_at_floor = []
+                    for offer in spot_offers:
+                        bid = _finite(offer.get("min_bid"))
+                        storage = _offer_storage_hourly_cost(offer, base.A100_PILOT_DURATION_SECONDS)
+                        hourly = bid + storage if bid is not None and bid > 0 and storage is not None else None
+                        spot_at_floor.append(dict(offer, dph_total=hourly))
+                    spot = classify_new_rental_budget(
+                        spot_at_floor, rows, spend, active_hours=1.0,
+                        a100_pilot=True, retain_new_disk=False,
+                    )
+                except (base.GateError, base.probe.ApiFailure):
+                    spot = "unavailable"
+                print(f"interruptible_hour_at_minimum_bid={spot}")
     except base.TransportFailure:
         outcome = "transport_error"
     except base.probe.ApiFailure as exc:
