@@ -655,7 +655,7 @@ class NewRentalBudgetDiagnosisTests(unittest.TestCase):
     def test_one_hour_a100_quote_checks_exact_hardware_and_remaining_budget(self):
         base = controller.base
         query = base.offer_search_payload(a100_pilot=True)
-        self.assertEqual(query["gpu_name"], {"eq": "A100_SXM4"})
+        self.assertIn("A100 SXM4", query["gpu_name"]["in"])
         self.assertEqual(query["num_gpus"], {"eq": 8})
         self.assertEqual(query["duration"], {"gte": 3600})
         row = {

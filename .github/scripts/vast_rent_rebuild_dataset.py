@@ -143,7 +143,10 @@ def offer_search_payload(*, a100_pilot: bool = False) -> dict:
         "verified": {"eq": True},
         "rentable": {"eq": True},
         "rented": {"eq": False},
-        "gpu_name": {"eq": "A100_SXM4" if a100_pilot else "RTX_3060"},
+        "gpu_name": (
+            {"in": ["A100 SXM4", "A100 SXM4 40GB", "A100 SXM4 80GB"]}
+            if a100_pilot else {"eq": "RTX_3060"}
+        ),
         "num_gpus": {"eq": 8 if a100_pilot else 2},
         "gpu_ram": {"gte": A100_PILOT_MIN_GPU_MEMORY_MB if a100_pilot else MIN_GPU_MEMORY_MB},
         "compute_cap": {"gte": 800 if a100_pilot else MIN_COMPUTE_CAPABILITY},
@@ -380,7 +383,13 @@ def offer_quote(*, a100_pilot: bool = False) -> tuple[bool, list[dict]]:
     query = offer_search_payload(a100_pilot=a100_pilot)
     # Vast's offer search is a read-only POST. allocated_storage is a top-level
     # price input; disk_space only requires enough free host capacity.
-    payload = probe.api_json(api_key(), "/bundles", "POST", query)
+    request = query
+    if a100_pilot:
+        # Check the market before applying the training-specific host requirements.
+        market_filters = {"limit", "type", "rentable", "gpu_name", "num_gpus", "allocated_storage"}
+        request = {key: value for key, value in query.items() if key in market_filters}
+        request["order"] = [["dph_total", "asc"]]
+    payload = probe.api_json(api_key(), "/bundles/" if a100_pilot else "/bundles", "POST", request)
     rows = payload if isinstance(payload, list) else (
         payload.get("offers", payload.get("results"))
         if isinstance(payload, dict) else None
