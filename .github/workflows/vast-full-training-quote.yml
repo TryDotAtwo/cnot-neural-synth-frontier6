@@ -36,8 +36,12 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == push ]] && python3 -c 'import json; from pathlib import Path; raise SystemExit(json.loads(Path(".github/diagnostics/cnot-full-training-quote.json").read_text()).get("hardware") != "8x3060")'; then
-            python3 .github/scripts/vast_readonly_inventory.py --8x3060-quote
-          else
-            python3 .github/scripts/vast_full_training_controller.py quote-check
+          hardware=legacy
+          if [[ "$EVENT_NAME" == push ]]; then
+            hardware="$(python3 -c 'import json; from pathlib import Path; print(json.loads(Path(".github/diagnostics/cnot-full-training-quote.json").read_text()).get("hardware", "legacy"))')"
           fi
+          case "$hardware" in
+            8x3060) python3 .github/scripts/vast_readonly_inventory.py --8x3060-quote ;;
+            8xa100-sxm4) python3 .github/scripts/vast_full_training_controller.py quote-check --a100-pilot ;;
+            *) python3 .github/scripts/vast_full_training_controller.py quote-check ;;
+          esac

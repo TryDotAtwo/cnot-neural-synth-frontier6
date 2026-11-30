@@ -1,5 +1,5 @@
 {
-  "purpose": "Check on-demand and interruptible 8x RTX 3060 availability without changing any resource",
-  "hardware": "8x3060",
-  "revision": 3
+  "purpose": "Check the one-hour 8x A100 SXM4 pilot against the existing project cap without changing Vast resources",
+  "hardware": "8xa100-sxm4",
+  "revision": 1
 }

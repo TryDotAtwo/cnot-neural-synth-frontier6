@@ -669,7 +669,9 @@ def _start_target(
 
 
 
-def _offer_storage_hourly_cost(row: object) -> float | None:
+def _offer_storage_hourly_cost(
+    row: object, min_duration: int = base.MIN_OFFER_DURATION_SECONDS
+) -> float | None:
     """Convert the quoted $/GB/month tariff using the exact request allocation."""
     if not isinstance(row, dict):
         return None
@@ -679,7 +681,7 @@ def _offer_storage_hourly_cost(row: object) -> float | None:
     if (
         monthly_per_gb is None or monthly_per_gb < 0
         or disk_gb != base.DISK_GB
-        or duration != base.MIN_OFFER_DURATION_SECONDS
+        or duration != min_duration
     ):
         return None
     hourly = monthly_per_gb * disk_gb / 720.0
@@ -731,6 +733,7 @@ def classify_new_rental_budget(
     rows: object,
     spent: object,
     active_hours: object = ACTIVE_HOURS,
+    *, a100_pilot: bool = False,
 ) -> str:
     """Classify an exact read-only quote without exposing prices or offer IDs."""
     if not isinstance(offers, list) or not isinstance(rows, list):
@@ -749,17 +752,20 @@ def classify_new_rental_budget(
     saw_valid_offer = False
     saw_unknown_offer = False
     fits_without_prior_spend = False
+    matches_gpu = base.is_8xa100_sxm4 if a100_pilot else base.is_2x3060
+    min_duration = base.A100_PILOT_DURATION_SECONDS if a100_pilot else base.MIN_OFFER_DURATION_SECONDS
+    # The one-hour A100 allocation already includes the time reserved for stopping.
+    reserved_active = active if a100_pilot else active + base.STOP_RESERVE_HOURS
     for offer in offers:
-        if not isinstance(offer, dict) or not base.is_2x3060(offer):
+        if not isinstance(offer, dict) or not matches_gpu(offer):
             saw_unknown_offer = True
             continue
         rate = _finite(offer.get("dph_total"))
-        storage_hourly = _offer_storage_hourly_cost(offer)
+        storage_hourly = _offer_storage_hourly_cost(offer, min_duration)
         if rate is None or rate <= 0 or storage_hourly is None:
             saw_unknown_offer = True
             continue
         saw_valid_offer = True
-        reserved_active = active + base.STOP_RESERVE_HOURS
         if full_run_budget_allows(
             spend_value,
             rate,
@@ -1579,7 +1585,7 @@ def _summarize_quote(
             pass
 
 
-def quote_check() -> int:
+def quote_check(*, a100_pilot: bool = False) -> int:
     """Read-only market quote and total-project budget classification."""
     checked = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     outcome = "inputs_unknown"
@@ -1587,10 +1593,18 @@ def quote_check() -> int:
     try:
         rows = base.instance_rows()
         spend = base.project_charges()
-        market_empty, offers = base.offer_quote()
+        market_empty, offers = base.offer_quote(a100_pilot=True) if a100_pilot else base.offer_quote()
         if market_empty:
             outcome = "empty_market"
-            full_run = pilot = "no_eligible_offer"
+            pilot = "no_eligible_offer"
+            if not a100_pilot:
+                full_run = pilot
+        elif a100_pilot:
+            pilot = classify_new_rental_budget(offers, rows, spend, active_hours=1.0, a100_pilot=True)
+            if pilot == "inputs_unknown":
+                outcome = "inputs_unknown"
+            else:
+                outcome = "within_cap" if pilot == "within_cap" else "negative_classification"
         else:
             full_run = classify_new_rental_budget(
                 offers, rows, spend, active_hours=ACTIVE_HOURS
@@ -1825,6 +1839,7 @@ def _summarize_budget(
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("start", "monitor", "cleanup", "budget-check", "quote-check"))
+    parser.add_argument("--a100-pilot", action="store_true")
     parser.add_argument("--window-seconds", type=int, default=MONITOR_SECONDS)
     args = parser.parse_args()
     if args.mode == "start":
@@ -1834,7 +1849,7 @@ def main() -> int:
     if args.mode == "cleanup":
         return cleanup()
     if args.mode == "quote-check":
-        return quote_check()
+        return quote_check(a100_pilot=args.a100_pilot)
     return budget_check()
 
 

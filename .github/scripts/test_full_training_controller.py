@@ -652,6 +652,35 @@ class NewRentalBudgetDiagnosisTests(unittest.TestCase):
                     "inputs_unknown",
                 )
 
+    def test_one_hour_a100_quote_checks_exact_hardware_and_remaining_budget(self):
+        base = controller.base
+        query = base.offer_search_payload(a100_pilot=True)
+        self.assertEqual(query["gpu_name"], {"eq": "A100_SXM4"})
+        self.assertEqual(query["num_gpus"], {"eq": 8})
+        self.assertEqual(query["duration"], {"gte": 3600})
+        row = {
+            "id": 1, "gpu_name": "A100 SXM4", "num_gpus": 8,
+            "gpu_ram": 40_536, "compute_cap": 800, "cuda_max_good": 12.8,
+            "duration": 3600, "disk_space": 512, "reliability": 0.99,
+            "rentable": True, "rented": False, "direct_port_count": 1,
+            "verified": True, "dph_total": 5.0, "storage_cost": 0.0,
+        }
+        offers = base.eligible_offers(
+            [row, dict(row, gpu_name="A100 PCIe"), dict(row, num_gpus=7),
+             dict(row, duration=3599)],
+            query,
+            a100_pilot=True,
+        )
+        self.assertEqual(len(offers), 1)
+        for spent, expected in ((14.75, "within_cap"), (14.76, "insufficient_remaining_budget")):
+            with self.subTest(spent=spent):
+                self.assertEqual(
+                    controller.classify_new_rental_budget(
+                        offers, [], spent, active_hours=1.0, a100_pilot=True
+                    ),
+                    expected,
+                )
+
     def test_quote_check_separates_negative_full_projection_from_pilot(self):
         import io
         from contextlib import redirect_stdout

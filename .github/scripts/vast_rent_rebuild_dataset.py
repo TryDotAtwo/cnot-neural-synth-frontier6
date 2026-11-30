@@ -35,6 +35,8 @@ MAX_STOP_SECONDS = 300
 BUDGET_POLL_SECONDS = 300
 STOP_RESERVE_HOURS = (MAX_STOP_SECONDS + BUDGET_POLL_SECONDS) / 3600.0
 MIN_OFFER_DURATION_SECONDS = int((48.0 + STOP_RESERVE_HOURS) * 3600.0)
+A100_PILOT_DURATION_SECONDS = 3600
+A100_PILOT_MIN_GPU_MEMORY_MB = 38 * 1024
 ALLOWED_OUTCOMES = {
     "accepted", "configuration_missing", "run_identity_invalid",
     "label_collision", "existing_2x3060_present", "offer_gate",
@@ -133,7 +135,7 @@ def existing_rebuild_budget_allows(row: object, spent: object) -> bool:
     )
 
 
-def offer_search_payload() -> dict:
+def offer_search_payload(*, a100_pilot: bool = False) -> dict:
     """Exact read-only quote contract; allocated_storage controls price and create size."""
     return {
         "limit": 100,
@@ -141,23 +143,26 @@ def offer_search_payload() -> dict:
         "verified": {"eq": True},
         "rentable": {"eq": True},
         "rented": {"eq": False},
-        "gpu_name": {"eq": "RTX_3060"},
-        "num_gpus": {"eq": 2},
-        "gpu_ram": {"gte": MIN_GPU_MEMORY_MB},
-        "compute_cap": {"gte": MIN_COMPUTE_CAPABILITY},
+        "gpu_name": {"eq": "A100_SXM4" if a100_pilot else "RTX_3060"},
+        "num_gpus": {"eq": 8 if a100_pilot else 2},
+        "gpu_ram": {"gte": A100_PILOT_MIN_GPU_MEMORY_MB if a100_pilot else MIN_GPU_MEMORY_MB},
+        "compute_cap": {"gte": 800 if a100_pilot else MIN_COMPUTE_CAPABILITY},
         "cuda_max_good": {"gte": MIN_CUDA_VERSION},
         "reliability": {"gte": MIN_RELIABILITY},
         "direct_port_count": {"gte": 1},
         "disk_space": {"gte": DISK_GB},
-        "duration": {"gte": MIN_OFFER_DURATION_SECONDS},
+        "duration": {"gte": A100_PILOT_DURATION_SECONDS if a100_pilot else MIN_OFFER_DURATION_SECONDS},
         "allocated_storage": DISK_GB,
     }
 
 
-def eligible_offers(rows: object, query: object | None = None) -> list[dict]:
+def eligible_offers(
+    rows: object, query: object | None = None, *, a100_pilot: bool = False
+) -> list[dict]:
     if not isinstance(rows, list):
         raise GateError("offer inventory has an unknown shape")
-    contract = offer_search_payload() if query is None else query
+    expected = offer_search_payload(a100_pilot=a100_pilot)
+    contract = expected if query is None else query
     if not isinstance(contract, dict):
         raise GateError("offer quote request has an unknown shape")
     allocated_storage = finite_number(contract.get("allocated_storage"))
@@ -166,10 +171,8 @@ def eligible_offers(rows: object, query: object | None = None) -> list[dict]:
         finite_number(duration_filter.get("gte"))
         if isinstance(duration_filter, dict) else None
     )
-    if (
-        allocated_storage != DISK_GB
-        or min_duration != MIN_OFFER_DURATION_SECONDS
-    ):
+    expected_duration = expected["duration"]["gte"]
+    if allocated_storage != DISK_GB or min_duration != expected_duration:
         raise GateError("offer quote does not pin the approved disk and duration")
 
     eligible = []
@@ -207,12 +210,11 @@ def eligible_offers(rows: object, query: object | None = None) -> list[dict]:
             isinstance(verified, str) and verified.strip().casefold() == "verified"
         )
         checks = (
-            "rtx3060" in gpu_name and "rtx3060ti" not in gpu_name,
-            gpu_count == 2,
-            memory is not None and memory >= MIN_GPU_MEMORY_MB,
-            capability is not None and capability >= MIN_COMPUTE_CAPABILITY,
+            is_8xa100_sxm4(row) if a100_pilot else ("rtx3060" in gpu_name and "rtx3060ti" not in gpu_name and gpu_count == 2),
+            memory is not None and memory >= expected["gpu_ram"]["gte"],
+            capability is not None and (capability == 800 if a100_pilot else capability >= MIN_COMPUTE_CAPABILITY),
             cuda_max is not None and cuda_max >= MIN_CUDA_VERSION,
-            duration is not None and duration >= MIN_OFFER_DURATION_SECONDS,
+            duration is not None and duration >= expected_duration,
             capacity is not None and capacity >= DISK_GB,
             reliability is not None and reliability >= MIN_RELIABILITY,
             truth(row.get("rentable")),
@@ -226,7 +228,7 @@ def eligible_offers(rows: object, query: object | None = None) -> list[dict]:
         if all(checks):
             quoted = dict(row)
             quoted["_quote_allocated_storage_gb"] = DISK_GB
-            quoted["_quote_min_duration_seconds"] = MIN_OFFER_DURATION_SECONDS
+            quoted["_quote_min_duration_seconds"] = expected_duration
             eligible.append(quoted)
     eligible.sort(
         key=lambda row: (
@@ -364,9 +366,18 @@ def is_2x3060(row: dict) -> bool:
     )
 
 
-def offer_quote() -> tuple[bool, list[dict]]:
+def is_8xa100_sxm4(row: dict) -> bool:
+    name = re.sub(r"[\s_-]+", "", str(row.get("gpu_name") or "")).casefold()
+    count = row.get("num_gpus", row.get("gpu_count"))
+    return bool(
+        re.fullmatch(r"(?:nvidia)?a100sxm4(?:40gb|80gb)?", name)
+        and type(count) is int and count == 8
+    )
+
+
+def offer_quote(*, a100_pilot: bool = False) -> tuple[bool, list[dict]]:
     """Return whether the raw market is empty and its eligible offers."""
-    query = offer_search_payload()
+    query = offer_search_payload(a100_pilot=a100_pilot)
     # Vast's offer search is a read-only POST. allocated_storage is a top-level
     # price input; disk_space only requires enough free host capacity.
     payload = probe.api_json(api_key(), "/bundles", "POST", query)
@@ -376,7 +387,7 @@ def offer_quote() -> tuple[bool, list[dict]]:
     )
     if not isinstance(rows, list):
         raise GateError("offer inventory has an unknown shape")
-    return not rows, eligible_offers(rows, query)
+    return not rows, eligible_offers(rows, query, a100_pilot=a100_pilot)
 
 
 def offer_inventory() -> list[dict]:
