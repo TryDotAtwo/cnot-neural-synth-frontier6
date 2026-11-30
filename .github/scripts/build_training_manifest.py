@@ -286,6 +286,8 @@ def build_manifest(
     checkpoint_every_attempts: int = CHECKPOINT_EVERY,
     prevalidated_device_closure_audit: bool = False,
     require_all_updates: bool = False,
+    *,
+    cache_root_f08: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     if type(gpu_count) is not int or not 1 <= gpu_count <= MAX_CUDA_DEVICES:
         raise ValueError("GPU count must be between one and eight")
@@ -298,7 +300,11 @@ def build_manifest(
         dataset_path, dataset_sha256, checkpoint_dir, resume, attempts, target_attempts,
         checkpoint_every_attempts,
     )
-    if type(prevalidated_device_closure_audit) is not bool or type(require_all_updates) is not bool:
+    if (
+        type(prevalidated_device_closure_audit) is not bool
+        or type(require_all_updates) is not bool
+        or type(cache_root_f08) is not bool
+    ):
         raise ValueError("training execution flags")
     manifest: dict[str, Any] = {
         "schema": RUN_SCHEMA,
@@ -338,7 +344,8 @@ def build_manifest(
             "adaptive_neighbor_chunk": True,
             "share_candidate_wire_projections": True,
             "share_training_wire_projections_min_width": 8,
-            "cache_root_f08": True,
+            # Without an eager cache the device computes F08 for each sampled root.
+            "cache_root_f08": cache_root_f08,
             "sequential_batch_gradients": True,
             "prevalidated_device_closure_audit": prevalidated_device_closure_audit,
             "teacher_temperature": 4.0,
@@ -501,6 +508,10 @@ def main() -> int:
     parser.add_argument("--checkpoint-every-attempts", type=int, default=CHECKPOINT_EVERY)
     parser.add_argument("--prevalidated-device-closure-audit", action="store_true")
     parser.add_argument("--require-all-updates", action="store_true")
+    parser.add_argument(
+        "--cache-root-f08", action="store_true",
+        help="Precompute F08 for the dataset on every GPU; use the same setting when resuming a checkpoint.",
+    )
     parser.add_argument("--output", required=True)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--self-test", action="store_true")
@@ -554,6 +565,7 @@ def main() -> int:
             args.checkpoint_every_attempts,
             args.prevalidated_device_closure_audit,
             args.require_all_updates,
+            cache_root_f08=args.cache_root_f08,
         )
         output_path = pathlib.Path(args.output)
         provenance_path = output_path.with_suffix(output_path.suffix + ".provenance.json")
