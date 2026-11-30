@@ -8,7 +8,7 @@ import unittest
 from build_training_manifest import _self_test_profile, _write_private_json, build_manifest
 from run_a100_training import (
     BATCH, CHECKPOINT_INTERVAL, DEVICES, MODEL_PARAMETERS, PILOT, TARGET,
-    LaunchError, bind_contract, checkpoint_progress, train,
+    LaunchError, bind_contract, checkpoint_progress, sampled_vram, train,
 )
 
 
@@ -108,6 +108,15 @@ class A100LaunchTests(unittest.TestCase):
         bind_contract(path, {"batch": 64}, True)
         with self.assertRaisesRegex(LaunchError, "changed"):
             bind_contract(path, {"batch": 32}, True)
+
+    def test_vram_summary_maps_physical_uuid_and_preserves_missing_card(self):
+        sample = self.directory / "vram.csv"
+        sample.write_text("now, GPU-b, 120\nnow, GPU-a, 33\nagain, GPU-b, 100\n")
+        devices = [{"uuid": "GPU-a"}, {"uuid": "GPU-b"}, {"uuid": "GPU-c"}]
+        self.assertEqual(sampled_vram(sample, devices), {
+            "status": "incomplete", "peak_mib_by_cuda_ordinal": [33, 120, None],
+        })
+        self.assertEqual(sampled_vram(sample, devices[:2])["status"], "sampled")
 
     def test_timeout_terminates_subprocess(self):
         from run_a100_training import Runner

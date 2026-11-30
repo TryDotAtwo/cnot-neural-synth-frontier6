@@ -12,7 +12,7 @@ The sampler crosses epoch boundaries without padding or dropping examples.
 
 ## Run from the approved remote environment
 
-Use the pinned source checkout and the sealed 10,000-train-row artifact with
+Use Python 3.11 or newer and the pinned source checkout and the sealed 10,000-train-row artifact with
 all 14 widths from n=8 through n=144. Pass the previously recorded hashes of
 the dataset and the explicitly selected feature context profile. The repository's
 `n10-test-support-v1` profile has width-specific contexts at n=10. Use its
@@ -21,7 +21,8 @@ inputs have distinct model representations.
 
 The tested build lane uses Rust, CMake, PyTorch 2.9.0 with CUDA 12.8 and CUDA devel
 headers. Match that environment on the node and expose all eight A100s to the
-process. Set `CUDAToolkit_ROOT` if nvcc is outside the normal toolkit layout.
+process on an exclusive allocation. The launcher prevents another invocation
+by the same Unix user in the same host namespace. Set `CUDAToolkit_ROOT` if nvcc is outside the normal toolkit layout.
 A compatible persistent cargo target is optional. Reserve at least 57 GiB
 free for the full run after compilation and keep the run directory on private
 persistent storage outside the checkout. Use that same directory for resume.
@@ -56,7 +57,8 @@ training. Checkpoints store compact audit counters and reject a different
 training contract on resume. Timing separates update intervals from
 checkpoint writes and the remaining setup/finalization. The per-device
 `nvidia-smi` CSV is sampled once per second during a training process and gives
-an observed high-water mark. It may miss shorter allocation spikes.
+an observed high-water mark mapped by GPU UUID to CUDA ordinal. The receipt
+marks incomplete sampling explicitly. It may miss shorter allocation spikes.
 
 Keep the pilot's measured rows/s, checkpoint and restore times, topology, and
 sampled peak memory private. The forecast projects the observed average on

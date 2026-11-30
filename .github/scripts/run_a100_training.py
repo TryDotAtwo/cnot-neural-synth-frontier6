@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import suppress
+import csv
 import hashlib
 import json
 import math
@@ -41,6 +42,7 @@ DISABLED_ENV = (
 GPU_PROBE = """
 import json
 from pathlib import Path
+from uuid import UUID
 import torch
 from torch.cuda import nccl
 
@@ -54,7 +56,8 @@ for index in range(8):
     if ("A100" not in p.name or "MIG" in p.name or (p.major, p.minor) != (8, 0)
             or p.total_memory < 38 * (1 << 30)):
         raise RuntimeError("expected eight full A100s (40 or 80 GB)")
-    devices.append({"ordinal": index, "name": p.name, "total_memory": p.total_memory})
+    devices.append({"ordinal": index, "name": p.name, "total_memory": p.total_memory,
+                    "uuid": "GPU-" + str(UUID(bytes=bytes(p.uuid.bytes)))})
 # Exercise the same single-process NCCL reduce and broadcast used by the trainer.
 tensors = [torch.full((1024,), i + 1., device=f"cuda:{i}") for i in range(8)]
 if not nccl.is_available(tensors):
@@ -79,6 +82,25 @@ def read_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise LaunchError("invalid JSON object")
     return value
+
+
+def sampled_vram(path: Path, devices: list[dict[str, Any]]) -> dict[str, Any]:
+    peaks: dict[str, int] = {}
+    try:
+        with path.open(newline="") as fp:
+            for row in csv.reader(fp):
+                if len(row) != 3:
+                    continue
+                _, gpu, mib = (value.strip() for value in row)
+                if mib.isdecimal():
+                    peaks[gpu] = max(peaks.get(gpu, 0), int(mib))
+    except (OSError, UnicodeError, csv.Error):
+        pass
+    ordered = [peaks.get(device["uuid"]) for device in devices]
+    return {
+        "status": "sampled" if all(value is not None for value in ordered) else "incomplete",
+        "peak_mib_by_cuda_ordinal": ordered,
+    }
 
 
 def progress_is(progress: Any, count: int) -> bool:
@@ -147,10 +169,11 @@ def bind_contract(path: Path, contract: dict[str, Any], has_checkpoint: bool) ->
 
 
 class Runner:
-    def __init__(self, log_dir: Path, seconds: float, env: dict[str, str]):
+    def __init__(self, log_dir: Path, seconds: float, env: dict[str, str], lock_fds: tuple[int, ...] = ()):
         self.log_dir = log_dir
         self.deadline = time.monotonic() + seconds
         self.env = env
+        self.lock_fds = lock_fds
         self.stage = "initializing"
 
     def run(
@@ -173,12 +196,13 @@ class Runner:
                 if sample_vram:
                     with (self.log_dir / f"{stage}.vram.csv").open("xb") as vram:
                         monitor = subprocess.Popen(
-                            ["nvidia-smi", "--query-gpu=timestamp,index,memory.used",
+                            ["nvidia-smi", "--query-gpu=timestamp,uuid,memory.used",
                              "--format=csv,noheader,nounits", "--loop-ms=1000"],
                             stdout=vram, stderr=err, start_new_session=True,
                         )
                 with subprocess.Popen(
                     argv, env=self.env, stdout=out, stderr=err, start_new_session=True,
+                    pass_fds=self.lock_fds,
                 ) as child:
                     try:
                         status = child.wait(timeout=max(0, timeout - (time.monotonic() - start)))
@@ -281,13 +305,30 @@ def prepare_and_train(args: argparse.Namespace, runner: Runner, repo: Path) -> N
         "schema": RUN_SCHEMA, "source_sha": args.source_sha, "profile_sha256": args.profile_sha256,
         "base_manifest_sha256": hashlib.sha256(base_path.read_bytes()).hexdigest(),
         "visible_devices": env.get("CUDA_VISIBLE_DEVICES"),
-        "devices": gpu["devices"], "torch": gpu["torch"], "nccl": gpu["nccl"],
+        "devices": [{key: value for key, value in device.items() if key != "uuid"} for device in gpu["devices"]],
+        "torch": gpu["torch"], "nccl": gpu["nccl"],
     }
     bind_contract(args.run_dir / "run-contract.json", contract, start > 0)
 
+    # torch-sys 0.22 chooses python/python3 from PATH independently of PYTHON.
+    python_dir = Path(sys.executable).parent
+    env["PATH"] = os.pathsep.join((str(python_dir), env.get("PATH", os.defpath)))
+    if (python_dir / "python").is_file():
+        env["VIRTUAL_ENV"] = sys.prefix
+        python_name = "python"
+    else:
+        env.pop("VIRTUAL_ENV", None)
+        python_name = "python3"
+    tch_python, _ = runner.run("torch_build_interpreter", [
+        python_name, "-c",
+        "import pathlib, torch; print(pathlib.Path(torch.__file__).resolve().parent / 'lib')",
+    ], max_seconds=30)
+    if tch_python.read_text().strip() != gpu["torch_lib"]:
+        raise LaunchError("torch-sys would import a different PyTorch")
     nvcc = shutil.which(env.get("CUDACXX", "nvcc"), path=env.get("PATH"))
     if nvcc is None:
         raise LaunchError("nvcc is missing")
+    runner.run("nvcc_version", [nvcc, "--version"], max_seconds=30)
     torch_lib = Path(gpu["torch_lib"])
     cuda = Path(env.get("CUDAToolkit_ROOT") or env.get("CUDA_HOME") or Path(nvcc).resolve().parent.parent)
     if not (torch_lib / "libtorch_cuda.so").is_file():
@@ -330,6 +371,9 @@ def prepare_and_train(args: argparse.Namespace, runner: Runner, repo: Path) -> N
         runner, release / "cnot103-train", base, args.dataset_sha256,
         checkpoint_dir, args.mode, start,
     )
+    for interval in intervals:
+        samples = runner.log_dir / f"train_to_{interval['end']}.vram.csv"
+        interval["vram"] = sampled_vram(samples, gpu["devices"])
     end, last = checkpoint_progress(checkpoint_dir)
     expected_end = PILOT + 1 if args.mode == "pilot" else TARGET
     if end != expected_end:
@@ -375,8 +419,8 @@ def main() -> int:
     parser.add_argument("--time-limit-seconds", required=True, type=int)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[2]
-    if sys.platform != "linux":
-        parser.error("requires a Linux A100 node")
+    if sys.platform != "linux" or sys.version_info < (3, 11):
+        parser.error("requires a Linux A100 node with Python 3.11 or later")
     if (
         args.time_limit_seconds <= 0 or not SOURCE_SHA.fullmatch(args.source_sha)
         or not HEX_SHA.fullmatch(args.dataset_sha256) or not HEX_SHA.fullmatch(args.profile_sha256)
@@ -397,16 +441,19 @@ def main() -> int:
     import fcntl
 
     args.run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (args.run_dir / ".launch.lock").open("a") as lock:
+    node_lock = Path("/tmp") / f"cnot103-eight-a100-{os.getuid()}.lock"
+    node_fd = os.open(node_lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(node_fd, "r+") as node, (args.run_dir / ".launch.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for held in (node, lock):
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print("a100_training=already_running")
             return 1
         log_dir = args.run_dir / "invocations" / uuid4().hex
         log_dir.mkdir(mode=0o700, parents=True)
         env = {k: v for k, v in os.environ.items() if k not in DISABLED_ENV}
-        runner = Runner(log_dir, args.time_limit_seconds, env)
+        runner = Runner(log_dir, args.time_limit_seconds, env, (node.fileno(), lock.fileno()))
         try:
             prepare_and_train(args, runner, repo)
         except (LaunchError, OSError, ValueError, KeyError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
