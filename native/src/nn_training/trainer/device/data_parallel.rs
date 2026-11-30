@@ -1,180 +1,202 @@
-//! Synchronous two-replica CUDA updates with one sampler and one AdamW owner.
+//! Synchronous CUDA data parallelism with one sampler and one AdamW owner.
 
 use super::{DeviceUpdateLoss, FlatAdamW, NeuralTrainer, StepOutcome, TchTrainingError};
 use crate::model::FusionDistanceField;
+use crate::training::{partition_batch, RankWork};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use tch::{nn::VarStore, Device, Kind, Tensor};
 
+struct RankBatch {
+    work: RankWork,
+    attempt: u64,
+    batch_size: usize,
+}
+
+struct RankResult<A> {
+    gradient: Tensor,
+    defined: Vec<bool>,
+    data: DeviceUpdateLoss,
+    audits: Vec<(usize, A)>,
+}
+
 impl NeuralTrainer {
-    pub(crate) fn run_device_data_parallel_block<S>(
+    pub(crate) fn run_device_data_parallel_block<A, R>(
         &mut self,
         model: &FusionDistanceField,
         variables: &VarStore,
-        replica_variables: &mut VarStore,
+        replicas: &mut [(R, &VarStore)],
         attempts: u64,
         batch_size: usize,
-        sequential_batch_gradients: bool,
-        state: &mut S,
-        mut objective: impl FnMut(&mut S, usize, &[usize], usize) -> Result<DeviceUpdateLoss, String>,
-        commit_audit: impl FnOnce(&mut S) -> Result<(), TchTrainingError>,
-    ) -> Result<StepOutcome, TchTrainingError> {
+        sequential: bool,
+        mut primary_objective: impl FnMut(&[usize], u64, usize) -> Result<(DeviceUpdateLoss, A), String>,
+        commit_audit: impl FnOnce(&[A]) -> Result<(), TchTrainingError>,
+    ) -> Result<StepOutcome, TchTrainingError>
+    where
+        A: Send,
+        R: FnMut(&[usize], u64, usize) -> Result<(DeviceUpdateLoss, A), String> + Send,
+    {
         if self.poisoned {
             return Err(TchTrainingError::Invalid(
                 "trainer must restore a checkpoint after a failed optimizer update",
             ));
         }
-        if attempts == 0 || attempts > i64::MAX as u64 || batch_size < 2 {
-            return Err(TchTrainingError::Invalid("invalid device update interval"));
-        }
-        let Device::Cuda(master_index) = variables.device() else {
+        let ranks = replicas.len() + 1;
+        if attempts == 0
+            || attempts > i64::MAX as u64
+            || !(2..=8).contains(&ranks)
+            || batch_size < ranks
+        {
             return Err(TchTrainingError::Invalid(
-                "data-parallel master variables must reside on CUDA",
-            ));
-        };
-        let Device::Cuda(replica_index) = replica_variables.device() else {
-            return Err(TchTrainingError::Invalid(
-                "data-parallel replica variables must reside on CUDA",
-            ));
-        };
-        if master_index == replica_index || model.device() != variables.device() {
-            return Err(TchTrainingError::Invalid(
-                "data-parallel model and variable devices must be distinct CUDA devices",
+                "invalid data-parallel update interval",
             ));
         }
-        let attempted = self
-            .progress
-            .attempted
+        let mut devices = vec![variables.device()];
+        for (_, replica) in replicas.iter() {
+            let device = replica.device();
+            if !matches!(device, Device::Cuda(_)) || devices.contains(&device) {
+                return Err(TchTrainingError::Invalid(
+                    "replica devices must be distinct CUDA devices",
+                ));
+            }
+            devices.push(device);
+        }
+        if !matches!(variables.device(), Device::Cuda(_)) || model.device() != variables.device() {
+            return Err(TchTrainingError::Invalid(
+                "master model and variables must use the same CUDA device",
+            ));
+        }
+        let start_attempt = self.progress.attempted;
+        let attempted = start_attempt
             .checked_add(attempts)
             .ok_or(TchTrainingError::Invalid(
                 "training attempt counter overflow",
             ))?;
         let mut flat = tch::no_grad(|| FlatAdamW::new(&self.optimizer, model))?;
-        let mut replica_pairs = bind_replica_parameters(&self.optimizer, variables, replica_variables)?;
-        crate::stage_profile::measure("replica_sync", || sync_replica(&mut replica_pairs))?;
-        let master_parameters = self
+        let mut replica_parameters = replicas
+            .iter()
+            .map(|(_, replica)| bind_replica_parameters(&self.optimizer, variables, replica))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut weight_buffers: Vec<_> = devices[1..]
+            .iter()
+            .map(|&device| Tensor::empty(flat.weights().size(), (Kind::Float, device)))
+            .collect();
+        self.poisoned = true;
+        sync_replicas(flat.weights(), &mut weight_buffers, &mut replica_parameters)?;
+        let primary_parameters: Vec<_> = self
             .optimizer
             .parameter_refs()
             .into_iter()
             .map(Tensor::shallow_clone)
-            .collect::<Vec<_>>();
-        let replica_parameters = replica_pairs
-            .iter()
-            .map(|(_, replica)| replica.shallow_clone())
-            .collect::<Vec<_>>();
-        let parameter_count = master_parameters.len();
+            .collect();
+        let groups = flat.group_count();
         let mut sampler = self.sampler.clone();
-        self.poisoned = true;
-        let result = (|| {
-            for _ in 0..attempts {
-                let indices = crate::stage_profile::measure("sampler", || sampler.next(batch_size))?;
-                let mut accumulated: [Vec<Option<Tensor>>; 2] = std::array::from_fn(|_| {
-                    (0..parameter_count).map(|_| None).collect()
+
+        let result = std::thread::scope(|scope| {
+            let mut workers = Vec::with_capacity(ranks - 1);
+            let mut joins = Vec::with_capacity(ranks - 1);
+            for ((objective, _), parameters) in replicas.iter_mut().zip(&replica_parameters) {
+                let parameters: Vec<_> = parameters.iter().map(Tensor::shallow_clone).collect();
+                let (send_work, receive_work) = sync_channel::<RankBatch>(1);
+                let (send_result, receive_result) = sync_channel(1);
+                let join = scope.spawn(move || {
+                    for batch in receive_work {
+                        let result = compute_rank(&parameters, groups, batch, objective);
+                        if send_result.send(result).is_err() {
+                            break;
+                        }
+                    }
                 });
-                let mut losses = Vec::with_capacity(2.max(batch_size));
-                let mut votes = Vec::with_capacity(2.max(batch_size));
-                let mut groups = Vec::with_capacity(2.max(batch_size));
-
-                if sequential_batch_gradients {
-                    for (position, index) in indices.iter().enumerate() {
-                        let replica = position % 2;
-                        let data = crate::stage_profile::measure("bellman_and_loss", || {
-                            objective(state, replica, std::slice::from_ref(index), position)
-                        })
-                        .map_err(TchTrainingError::Objective)?;
-                        accumulate_replica(
-                            &flat,
-                            replica,
-                            1,
-                            batch_size,
-                            data,
-                            &master_parameters,
-                            &replica_parameters,
-                            &mut accumulated,
-                            &mut losses,
-                            &mut votes,
-                            &mut groups,
-                        )?;
-                    }
-                } else {
-                    let split = batch_size.div_ceil(2);
-                    let first = &indices[..split];
-                    let data = crate::stage_profile::measure("bellman_and_loss", || {
-                        objective(state, 0, first, 0)
-                    })
-                    .map_err(TchTrainingError::Objective)?;
-                    accumulate_replica(
-                        &flat,
-                        0,
-                        first.len(),
-                        batch_size,
-                        data,
-                        &master_parameters,
-                        &replica_parameters,
-                        &mut accumulated,
-                        &mut losses,
-                        &mut votes,
-                        &mut groups,
-                    )?;
-                    if split < batch_size {
-                        let second = &indices[split..];
-                        let data = crate::stage_profile::measure("bellman_and_loss", || {
-                            objective(state, 1, second, split)
-                        })
-                        .map_err(TchTrainingError::Objective)?;
-                        accumulate_replica(
-                            &flat,
-                            1,
-                            second.len(),
-                            batch_size,
-                            data,
-                            &master_parameters,
-                            &replica_parameters,
-                            &mut accumulated,
-                            &mut losses,
-                            &mut votes,
-                            &mut groups,
-                        )?;
-                    }
-                }
-
-                let (total_gradient, defined) =
-                    crate::stage_profile::measure("gradient_flatten_transfer_reduce", || {
-                        let (master_gradient, master_defined) =
-                            flatten_gradients(&accumulated[0], &master_parameters);
-                        let (replica_gradient, replica_defined) =
-                            flatten_gradients(&accumulated[1], &replica_parameters);
-                        let total_gradient =
-                            master_gradient + replica_gradient.to_device(variables.device());
-                        let defined: Vec<_> = master_defined
-                            .into_iter()
-                            .zip(replica_defined)
-                            .map(|(a, b)| a || b)
-                            .collect();
-                        (total_gradient, defined)
-                    });
-                let loss = Tensor::stack(&losses, 0).sum(Kind::Float);
-                let update = DeviceUpdateLoss {
-                    valid: Tensor::stack(&votes, 0)
-                        .all()
-                        .logical_and(&loss.isfinite()),
-                    group_activity: Tensor::stack(&groups, 0).any_dim(0, false),
-                    loss,
-                };
-                crate::stage_profile::measure("adamw", || {
-                    tch::no_grad(|| {
-                        flat.update_flat(
-                            &mut self.optimizer,
-                            &update,
-                            &total_gradient,
-                            &defined,
-                        )
-                    })
-                })?;
-                crate::stage_profile::measure("replica_sync", || sync_replica(&mut replica_pairs))?;
+                joins.push(join);
+                workers.push((send_work, receive_result));
             }
+
+            let result = (|| {
+                let mut journal = Vec::new();
+                for attempt in start_attempt..attempted {
+                    let indices =
+                        crate::stage_profile::measure("sampler", || sampler.next(batch_size))?;
+                    let mut shards = partition_batch(&indices, ranks, sequential).into_iter();
+                    let outputs = crate::stage_profile::measure("rank_forward_backward", || {
+                        let primary_work = shards.next().expect("primary shard");
+                        for ((send, _), work) in workers.iter().zip(shards) {
+                            dispatch(
+                                send,
+                                RankBatch {
+                                    work,
+                                    attempt,
+                                    batch_size,
+                                },
+                            )?;
+                        }
+                        let mut outputs = vec![compute_rank(
+                            &primary_parameters,
+                            groups,
+                            RankBatch {
+                                work: primary_work,
+                                attempt,
+                                batch_size,
+                            },
+                            &mut primary_objective,
+                        )?];
+                        for (_, receive) in &workers {
+                            outputs.push(receive.recv().map_err(|_| worker_lost())??);
+                        }
+                        Ok::<_, TchTrainingError>(outputs)
+                    })?;
+                    let mut gradients = Vec::with_capacity(ranks);
+                    let mut defined = vec![false; primary_parameters.len()];
+                    let mut losses = Vec::with_capacity(ranks);
+                    let mut votes = Vec::with_capacity(ranks);
+                    let mut group_votes = Vec::with_capacity(ranks);
+                    let mut audits = Vec::new();
+                    for output in outputs {
+                        gradients.push(output.gradient);
+                        for (total, local) in defined.iter_mut().zip(output.defined) {
+                            *total |= local;
+                        }
+                        losses.push(output.data.loss.to_device(variables.device()));
+                        votes.push(output.data.valid.to_device(variables.device()));
+                        group_votes.push(output.data.group_activity.to_device(variables.device()));
+                        audits.extend(output.audits);
+                    }
+                    crate::stage_profile::measure("gradient_reduce", || {
+                        reduce_gradients(&mut gradients)
+                    })?;
+                    let loss = Tensor::stack(&losses, 0).sum(Kind::Float);
+                    let update = DeviceUpdateLoss {
+                        valid: Tensor::stack(&votes, 0).all().logical_and(&loss.isfinite()),
+                        group_activity: Tensor::stack(&group_votes, 0).any_dim(0, false),
+                        loss,
+                    };
+                    crate::stage_profile::measure("adamw", || {
+                        tch::no_grad(|| {
+                            flat.update_flat(&mut self.optimizer, &update, &gradients[0], &defined)
+                        })
+                    })?;
+                    sync_replicas(flat.weights(), &mut weight_buffers, &mut replica_parameters)?;
+                    audits.sort_unstable_by_key(|(position, _)| *position);
+                    journal.extend(audits.into_iter().map(|(_, audit)| audit));
+                }
+                Ok(journal)
+            })();
+            // On error every worker can finish its last job without a receiver.
+            // Close all channels and join before touching rollback state.
+            drop(workers);
+            let mut panicked = false;
+            for join in joins {
+                panicked |= join.join().is_err();
+            }
+            if panicked {
+                Err(worker_lost())
+            } else {
+                result
+            }
+        })
+        .and_then(|journal| {
             crate::stage_profile::measure("interval_audit_commit", || {
-                flat.finish(&mut self.optimizer, || commit_audit(state))
+                flat.finish(&mut self.optimizer, || commit_audit(&journal))
             })
-        })();
+        });
 
         match result {
             Ok((accepted, last)) => {
@@ -187,7 +209,8 @@ impl NeuralTrainer {
             }
             Err(error) => {
                 tch::no_grad(|| flat.rollback(&mut self.optimizer))?;
-                crate::stage_profile::measure("replica_sync", || sync_replica(&mut replica_pairs))?;
+                // Replicas will be initialized from the restored master when
+                // the next interval starts. Never reenter a failed collective.
                 self.poisoned = matches!(
                     error,
                     TchTrainingError::Invalid(crate::nn_training::optimizer::NONFINITE_CANDIDATE)
@@ -199,119 +222,130 @@ impl NeuralTrainer {
     }
 }
 
-fn bind_replica_parameters(
-    optimizer: &super::super::super::optimizer::AdamW,
-    master: &VarStore,
-    replica: &VarStore,
-) -> Result<Vec<(Tensor, Tensor)>, TchTrainingError> {
-    let names = optimizer.parameter_names();
-    let refs = optimizer.parameter_refs();
-    if names.len() != refs.len() {
-        return Err(TchTrainingError::Invalid("optimizer parameter identity mismatch"));
-    }
-    let master_values = master.variables();
-    let replica_values = replica.variables();
-    let mut pairs = Vec::with_capacity(names.len());
-    for (name, parameter) in names.iter().zip(refs) {
-        let source = master_values
-            .get(name)
-            .ok_or(TchTrainingError::Invalid("master parameter name is missing"))?;
-        let target = replica_values
-            .get(name)
-            .ok_or(TchTrainingError::Invalid("replica parameter name is missing"))?;
-        if source.data_ptr() != parameter.data_ptr()
-            || source.kind() != Kind::Float
-            || target.kind() != Kind::Float
-            || source.size() != target.size()
-            || source.device() != master.device()
-            || target.device() != replica.device()
-            || !target.requires_grad()
-        {
-            return Err(TchTrainingError::Invalid("replica parameter contract differs"));
-        }
-        pairs.push((source.shallow_clone(), target.shallow_clone()));
-    }
-    Ok(pairs)
+fn worker_lost() -> TchTrainingError {
+    TchTrainingError::Torch(tch::TchError::Torch("CUDA training worker stopped".into()))
 }
 
-fn sync_replica(pairs: &mut [(Tensor, Tensor)]) -> Result<(), TchTrainingError> {
-    tch::no_grad(|| -> Result<(), TchTrainingError> {
-        for (source, target) in pairs {
-            let source = source.to_device(target.device());
-            target.f_copy_(&source)?;
-        }
-        Ok(())
+fn dispatch(sender: &SyncSender<RankBatch>, batch: RankBatch) -> Result<(), TchTrainingError> {
+    sender.send(batch).map_err(|_| worker_lost())
+}
+
+fn sync_replicas(
+    weights: &Tensor,
+    buffers: &mut [Tensor],
+    parameters: &mut [Vec<Tensor>],
+) -> Result<(), TchTrainingError> {
+    crate::stage_profile::measure("replica_sync", || {
+        tch::no_grad(|| {
+            if buffers.len() == 1 {
+                buffers[0].f_copy_(weights)?;
+            } else {
+                let tensors: Vec<_> = std::iter::once(weights.shallow_clone())
+                    .chain(buffers.iter().map(Tensor::shallow_clone))
+                    .collect();
+                collective(&tensors, false)?;
+            }
+            for (buffer, parameters) in buffers.iter().zip(parameters) {
+                let mut start = 0;
+                for parameter in parameters {
+                    let size = parameter.numel() as i64;
+                    parameter.f_copy_(
+                        &buffer
+                            .narrow(0, start, size)
+                            .view(parameter.size().as_slice()),
+                    )?;
+                    start += size;
+                }
+            }
+            Ok(())
+        })
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn accumulate_replica(
-    flat: &FlatAdamW,
-    replica: usize,
-    local_count: usize,
-    batch_size: usize,
-    data: DeviceUpdateLoss,
-    master_parameters: &[Tensor],
-    replica_parameters: &[Tensor],
-    accumulated: &mut [Vec<Option<Tensor>>; 2],
-    losses: &mut Vec<Tensor>,
-    votes: &mut Vec<Tensor>,
-    groups: &mut Vec<Tensor>,
-) -> Result<(), TchTrainingError> {
-    if replica > 1 || local_count == 0 || batch_size == 0 || local_count > batch_size {
-        return Err(TchTrainingError::Invalid("invalid data-parallel batch partition"));
+fn reduce_gradients(gradients: &mut [Tensor]) -> Result<(), TchTrainingError> {
+    if gradients.len() == 2 {
+        let replica = gradients[1].to_device(gradients[0].device());
+        let _ = gradients[0].f_add_(&replica)?;
+        return Ok(());
     }
-    if replica == 0 {
-        flat.validate_loss(&data)?;
-    } else if replica_parameters.is_empty()
-        || data.loss.device() != replica_parameters[0].device()
-        || data.loss.kind() != Kind::Float
-        || data.loss.numel() != 1
-        || !data.loss.requires_grad()
-        || data.valid.device() != data.loss.device()
-        || data.valid.kind() != Kind::Bool
-        || data.valid.dim() != 0
-        || data.group_activity.device() != data.loss.device()
-        || data.group_activity.kind() != Kind::Bool
-        || data.group_activity.size() != [flat.group_count()]
-    {
-        return Err(TchTrainingError::Invalid(
-            "replica objective loss, validity or group participation has the wrong contract",
-        ));
-    }
-    let parameters = if replica == 0 {
-        master_parameters
-    } else {
-        replica_parameters
+    collective(gradients, true)
+}
+
+#[cfg(target_os = "linux")]
+fn collective(tensors: &[Tensor], reduce: bool) -> Result<(), TchTrainingError> {
+    crate::cuda::training_collective(tensors, reduce)?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collective(_: &[Tensor], _: bool) -> Result<(), TchTrainingError> {
+    Err(TchTrainingError::Invalid(
+        "more than two training devices require Linux with NCCL",
+    ))
+}
+
+fn compute_rank<A>(
+    parameters: &[Tensor],
+    group_count: i64,
+    batch: RankBatch,
+    objective: &mut impl FnMut(&[usize], u64, usize) -> Result<(DeviceUpdateLoss, A), String>,
+) -> Result<RankResult<A>, TchTrainingError> {
+    let device = parameters
+        .first()
+        .ok_or(TchTrainingError::Invalid("empty training rank"))?
+        .device();
+    let Device::Cuda(index) = device else {
+        return Err(TchTrainingError::Invalid("training rank must use CUDA"));
     };
-    if parameters.is_empty() || parameters.len() != accumulated[replica].len() {
-        return Err(TchTrainingError::Invalid("replica parameter count differs"));
-    }
-    let scaled = &data.loss * (local_count as f64 / batch_size as f64);
+    let _device_guard =
+        crate::cuda::DeviceGuard::enter(index).map_err(TchTrainingError::Objective)?;
     let refs: Vec<_> = parameters.iter().collect();
-    let gradients = crate::stage_profile::measure("backward", || {
-        Tensor::f_run_backward(&[&scaled], &refs, false, false)
-    })?;
-    if gradients.len() != accumulated[replica].len() {
-        return Err(TchTrainingError::Invalid(
-            "replica autograd gradient count differs from parameter count",
-        ));
-    }
-    crate::stage_profile::measure("replica_gradient_accumulate", || {
+    let mut accumulated: Vec<Option<Tensor>> = (0..parameters.len()).map(|_| None).collect();
+    let mut losses = Vec::with_capacity(batch.work.len());
+    let mut votes = Vec::with_capacity(batch.work.len());
+    let mut groups = Vec::with_capacity(batch.work.len());
+    let mut audits = Vec::with_capacity(batch.work.len());
+    for (position, indices) in batch.work {
+        let (data, audit) = crate::stage_profile::measure("bellman_and_loss", || {
+            objective(&indices, batch.attempt, position)
+        })
+        .map_err(TchTrainingError::Objective)?;
+        if data.loss.device() != device
+            || data.loss.kind() != Kind::Float
+            || data.loss.numel() != 1
+            || !data.loss.requires_grad()
+            || data.valid.device() != device
+            || data.valid.kind() != Kind::Bool
+            || data.valid.dim() != 0
+            || data.group_activity.device() != device
+            || data.group_activity.kind() != Kind::Bool
+            || data.group_activity.size() != [group_count]
+        {
+            return Err(TchTrainingError::Invalid(
+                "training rank objective tensor contract differs",
+            ));
+        }
+        let scaled = &data.loss * (indices.len() as f64 / batch.batch_size as f64);
+        let gradients = crate::stage_profile::measure("backward", || {
+            Tensor::f_run_backward(&[&scaled], &refs, false, false)
+        })?;
+        if gradients.len() != parameters.len() {
+            return Err(TchTrainingError::Invalid(
+                "autograd gradient count differs from parameter count",
+            ));
+        }
         tch::no_grad(|| -> Result<(), TchTrainingError> {
-            for ((sum, gradient), parameter) in accumulated[replica]
-                .iter_mut()
-                .zip(gradients)
-                .zip(parameters)
+            for ((sum, gradient), parameter) in
+                accumulated.iter_mut().zip(gradients).zip(parameters)
             {
                 if gradient.defined() {
                     if gradient.is_sparse()
                         || gradient.kind() != Kind::Float
-                        || gradient.device() != parameter.device()
+                        || gradient.device() != device
                         || gradient.size() != parameter.size()
                     {
                         return Err(TchTrainingError::Invalid(
-                            "replica gradient differs from its parameter contract",
+                            "training rank gradient tensor contract differs",
                         ));
                     }
                     *sum = Some(match sum.take() {
@@ -321,19 +355,66 @@ fn accumulate_replica(
                 }
             }
             Ok(())
-        })
-    })?;
-    let weight = local_count as f64 / batch_size as f64;
-    losses.push(data.loss.detach().to_device(master_parameters[0].device()) * weight);
-    votes.push(data.valid.to_device(master_parameters[0].device()));
-    groups.push(data.group_activity.to_device(master_parameters[0].device()));
-    Ok(())
+        })?;
+        losses.push(scaled.detach().view([]));
+        votes.push(data.valid);
+        groups.push(data.group_activity);
+        audits.push((position, audit));
+    }
+    let (gradient, defined) = flatten_gradients(&accumulated, parameters);
+    let data = DeviceUpdateLoss {
+        loss: Tensor::stack(&losses, 0).sum(Kind::Float),
+        valid: Tensor::stack(&votes, 0).all(),
+        group_activity: Tensor::stack(&groups, 0).any_dim(0, false),
+    };
+    Ok(RankResult {
+        gradient,
+        defined,
+        data,
+        audits,
+    })
 }
 
-fn flatten_gradients(
-    gradients: &[Option<Tensor>],
-    parameters: &[Tensor],
-) -> (Tensor, Vec<bool>) {
+fn bind_replica_parameters(
+    optimizer: &super::super::super::optimizer::AdamW,
+    master: &VarStore,
+    replica: &VarStore,
+) -> Result<Vec<Tensor>, TchTrainingError> {
+    let names = optimizer.parameter_names();
+    let refs = optimizer.parameter_refs();
+    if names.len() != refs.len() {
+        return Err(TchTrainingError::Invalid(
+            "optimizer parameter identity mismatch",
+        ));
+    }
+    let master_values = master.variables();
+    let replica_values = replica.variables();
+    let mut parameters = Vec::with_capacity(names.len());
+    for (name, parameter) in names.iter().zip(refs) {
+        let source = master_values.get(name).ok_or(TchTrainingError::Invalid(
+            "master parameter name is missing",
+        ))?;
+        let target = replica_values.get(name).ok_or(TchTrainingError::Invalid(
+            "replica parameter name is missing",
+        ))?;
+        if source.data_ptr() != parameter.data_ptr()
+            || source.kind() != Kind::Float
+            || target.kind() != Kind::Float
+            || source.size() != target.size()
+            || source.device() != master.device()
+            || target.device() != replica.device()
+            || !target.requires_grad()
+        {
+            return Err(TchTrainingError::Invalid(
+                "replica parameter contract differs",
+            ));
+        }
+        parameters.push(target.shallow_clone());
+    }
+    Ok(parameters)
+}
+
+fn flatten_gradients(gradients: &[Option<Tensor>], parameters: &[Tensor]) -> (Tensor, Vec<bool>) {
     let mut parts = Vec::with_capacity(parameters.len());
     let mut defined = Vec::with_capacity(parameters.len());
     for (gradient, parameter) in gradients.iter().zip(parameters) {

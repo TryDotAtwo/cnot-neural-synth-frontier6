@@ -93,7 +93,7 @@ pub(super) fn load_panel_checkpoint(
         manifest.objective,
         &manifest.training,
         widths,
-        None,
+        &[],
     )?;
     field.objective.bind_frozen_dataset(&field.dataset)?;
     if report["objective_sha256"] != field.objective.config_sha256()

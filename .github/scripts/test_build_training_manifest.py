@@ -252,8 +252,8 @@ class TrainingManifestTests(unittest.TestCase):
             self.assertEqual(json.loads(sidecar.read_text())["profile_id"], "self-test")
 
 
-    def test_one_and_two_gpu_manifests_are_explicit_and_invalid_counts_fail(self):
-        for gpu_count, expected_devices in ((1, [0]), (2, [0, 1])):
+    def test_gpu_count_and_global_batch(self):
+        for gpu_count, batch_size in ((1, 4), (2, 4), (8, 64)):
             manifest, provenance = build_manifest(
                 self.profile,
                 self.profile_bytes,
@@ -265,10 +265,11 @@ class TrainingManifestTests(unittest.TestCase):
                 target_attempts=1,
                 gpu_count=gpu_count,
             )
-            self.assertEqual(manifest["training"]["cuda_devices"], expected_devices)
+            self.assertEqual(manifest["training"]["cuda_devices"], list(range(gpu_count)))
+            self.assertEqual(manifest["training"]["batch_size"], batch_size)
             self.assertEqual(provenance["gpu_count"], gpu_count)
 
-        for invalid_count in (0, 3, True):
+        for invalid_count, batch_size in ((0, 8), (9, 9), (True, 8), (8, 7), (1, 0)):
             with self.assertRaises(ValueError):
                 build_manifest(
                     self.profile,
@@ -280,10 +281,11 @@ class TrainingManifestTests(unittest.TestCase):
                     attempts=1,
                     target_attempts=1,
                     gpu_count=invalid_count,
+                    batch_size=batch_size,
                 )
 
 
-    def test_cli_self_test_accepts_one_gpu(self):
+    def test_cli_self_test_accepts_eight_gpus_and_explicit_batch(self):
         import subprocess
         import sys
 
@@ -295,7 +297,9 @@ class TrainingManifestTests(unittest.TestCase):
                     str(Path(__file__).with_name("build_training_manifest.py")),
                     "--self-test",
                     "--gpu-count",
-                    "1",
+                    "8",
+                    "--batch-size",
+                    "16",
                     "--output",
                     str(output),
                 ],
@@ -309,8 +313,9 @@ class TrainingManifestTests(unittest.TestCase):
             provenance = json.loads(
                 output.with_suffix(output.suffix + ".provenance.json").read_text()
             )
-            self.assertEqual(manifest["training"]["cuda_devices"], [0])
-            self.assertEqual(provenance["gpu_count"], 1)
+            self.assertEqual(manifest["training"]["cuda_devices"], list(range(8)))
+            self.assertEqual(manifest["training"]["batch_size"], 16)
+            self.assertEqual(provenance["gpu_count"], 8)
 
 
 if __name__ == "__main__":

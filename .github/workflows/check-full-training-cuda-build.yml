@@ -136,6 +136,10 @@ jobs:
                 echo cargo_cuda_build_failed >"$status"
                 exit 13
               fi
+              if ! cargo test --no-run --locked --features cuda --test run_manifest >/runner_temp/cnot103-cuda-test-compile.log 2>&1; then
+                echo cargo_cuda_test_compile_failed >"$status"
+                exit 1
+              fi
               echo cuda_bins_built >"$status"
             ' >"$RUNNER_TEMP/cnot103-cuda-container.log" 2>&1; then
             result="$(cat "$RUNNER_TEMP/cnot103-cuda-build.status" 2>/dev/null || true)"
@@ -147,6 +151,7 @@ jobs:
               torch_abi_metadata_missing) echo 'cuda_build=pytorch_abi_metadata_missing' ;;
               torch_library_missing) echo 'cuda_build=torch_library_missing' ;;
               cargo_cuda_build_failed) echo 'cuda_build=native_cuda_compile_failed' ;;
+              cargo_cuda_test_compile_failed) echo 'cuda_build=training_cli_tests_compile_failed' ;;
               cuda_bins_built) echo 'cuda_build=passed' ;;
               *) echo 'cuda_build=container_execution_failed' ;;
             esac

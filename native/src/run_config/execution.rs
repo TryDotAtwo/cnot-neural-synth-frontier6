@@ -17,7 +17,7 @@ use crate::training_session::{
     FullGraphTrainingSession, TrainingSessionConfig, TrainingSessionResources,
 };
 use crate::CheckpointStore;
-use field::BoundField;
+use field::{BoundField, BoundReplica};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -45,10 +45,9 @@ pub fn execute_benchmark_manifest(path: &Path) -> Result<Value, String> {
         crate::torch_device::require_cuda_device(index)?;
     }
     profile.devices(&devices);
-    let replica_device = devices.get(1).copied();
     let pinned = artifacts::load(&manifest, &paths)?;
     let widths: std::collections::BTreeSet<u32> = pinned.dataset.train.records().iter().map(|r| r.state.dimension()).collect();
-    let BoundField { dataset, registry, plans, selected_count, mut objective, model, variables, mut replica } =
+    let BoundField { dataset, registry, plans, selected_count, mut objective, model, variables, mut replicas } =
         crate::stage_profile::measure("model_and_plans_setup", || {
             BoundField::build(
                 pinned,
@@ -58,7 +57,7 @@ pub fn execute_benchmark_manifest(path: &Path) -> Result<Value, String> {
                 manifest.objective,
                 &manifest.training,
                 widths,
-                replica_device,
+                &devices[1..],
             )
         })?;
     let (quality_before, quality_before_seconds) = if let Some(spec) = quality.as_ref() {
@@ -78,14 +77,12 @@ pub fn execute_benchmark_manifest(path: &Path) -> Result<Value, String> {
     })?;
     objective.bind_frozen_dataset(&dataset)?;
     let (last, evaluation_plans, prepared_seconds, update_seconds) =
-        if let Some(replica) = replica.as_mut() {
+        if !replicas.is_empty() {
             let mut runner = crate::objective::FullGraphObjectiveRunner::new(
                 &mut objective, &model, &variables, &registry, dataset.train.records(), None,
             )?.into_data_parallel(
                 plans,
-                &replica.model,
-                &mut replica.variables,
-                std::mem::take(&mut replica.plans),
+                replicas.iter_mut().map(BoundReplica::for_training).collect(),
             )?;
             for &index in &devices {
                 tch::Cuda::synchronize(index as i64);
@@ -216,7 +213,6 @@ pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
         Ok(())
     })?;
     profile.devices(&devices);
-    let replica_device = devices.get(1).copied();
     let pinned = artifacts::load(&manifest, &paths)?;
     let widths: std::collections::BTreeSet<u32> = pinned
         .dataset
@@ -233,7 +229,7 @@ pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
         mut objective,
         model,
         mut variables,
-        mut replica,
+        mut replicas,
     } = crate::stage_profile::measure("model_and_plans_setup", || {
         BoundField::build(
             pinned,
@@ -243,7 +239,7 @@ pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
             manifest.objective,
             &manifest.training,
             widths,
-            replica_device,
+            &devices[1..],
         )
     })?;
     let mut trainer = crate::stage_profile::measure("training_state_initialize", || {
@@ -280,14 +276,12 @@ pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
         if attempts == 0 {
             return Err("absolute target attempt count is already complete".into());
         }
-        if let Some(replica) = replica.as_mut() {
+        if !replicas.is_empty() {
             session
                 .run_device_data_parallel_attempts(
                     attempts,
                     plans,
-                    &replica.model,
-                    &mut replica.variables,
-                    std::mem::take(&mut replica.plans),
+                    replicas.iter_mut().map(BoundReplica::for_training).collect(),
                 )
                 .map_err(|e| format!("training session failed: {e}"))?
         } else {
@@ -315,7 +309,8 @@ pub fn execute_run_manifest(path: &Path) -> Result<Value, String> {
         "feature_model_inputs": selected_count,
         "model_parameters": variables.trainable_variables().iter().map(tch::Tensor::numel).sum::<usize>(),
         "training_runtime": runtime_id,
-        "cuda_devices": manifest.training.effective_cuda_devices(),
+        "cuda_devices": devices,
+        "batch_size": manifest.training.batch_size,
         "train_rows": dataset.train.len(),
         "dev_rows": dataset.dev.len(),
         "test_rows": dataset.test.len(),

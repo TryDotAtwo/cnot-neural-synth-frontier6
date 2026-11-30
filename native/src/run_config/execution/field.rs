@@ -2,7 +2,7 @@ use super::artifacts::PinnedRunData;
 use super::feature_runtime;
 use crate::device_feature_plan::DeviceFeaturePlan;
 use crate::model::FusionDistanceField;
-use crate::objective::FullGraphObjective;
+use crate::objective::{DeviceTrainingReplica, FullGraphObjective};
 use crate::run_config::manifest::{
     FeatureContextsSpec, FeaturePolicySpec, ModelSpec, ObjectiveSpec, TrainingSpec,
 };
@@ -20,15 +20,25 @@ pub(super) struct BoundField {
     pub objective: FullGraphObjective,
     pub model: FusionDistanceField,
     pub variables: VarStore,
-    pub replica: Option<BoundReplica>,
+    pub replicas: Vec<BoundReplica>,
 }
 
 pub(super) struct BoundReplica {
-    pub registry: FeatureRegistry,
     pub plans: HashMap<u32, DeviceFeaturePlan>,
     pub model: FusionDistanceField,
     pub variables: VarStore,
 }
+
+impl BoundReplica {
+    pub(super) fn for_training(&mut self) -> DeviceTrainingReplica<'_> {
+        DeviceTrainingReplica {
+            model: &mut self.model,
+            variables: &self.variables,
+            plans: std::mem::take(&mut self.plans),
+        }
+    }
+}
+
 impl BoundField {
     pub(super) fn build(
         data: PinnedRunData,
@@ -38,7 +48,7 @@ impl BoundField {
         objective: ObjectiveSpec,
         training: &TrainingSpec,
         widths: BTreeSet<u32>,
-        replica_device: Option<usize>,
+        replica_devices: &[usize],
     ) -> Result<Self, String> {
         let PinnedRunData {
             alphabets,
@@ -58,27 +68,7 @@ impl BoundField {
             widths.clone(),
             training.cuda_device,
         )?;
-        let replica_runtime = replica_device
-            .map(|index| {
-                feature_runtime::build(
-                    contexts,
-                    policy_spec.clone(),
-                    &alphabets,
-                    training.seed,
-                    widths,
-                    index,
-                )
-            })
-            .transpose()?;
-        if let Some(replica) = &replica_runtime {
-            if replica.selected_count != selected_count
-                || replica.registry.contract_sha256() != registry.contract_sha256()
-                || replica.policy.id().map_err(|e| e.to_string())?
-                    != master_policy.id().map_err(|e| e.to_string())?
-            {
-                return Err("replica feature runtime differs from the master contract".into());
-            }
-        }
+        let replica_alphabets = alphabets.clone();
         let objective = FullGraphObjective::new(
             alphabets,
             &registry,
@@ -100,25 +90,35 @@ impl BoundField {
             model_config.clone(),
         )
         .map_err(|e| e.to_string())?;
-        let replica = if let (Some(index), Some(runtime)) = (replica_device, replica_runtime) {
-            let variables = VarStore::new(Device::Cuda(index));
+        let mut replicas = Vec::with_capacity(replica_devices.len());
+        for &index in replica_devices {
+            let runtime = feature_runtime::build(
+                contexts.clone(),
+                policy_spec.clone(),
+                &replica_alphabets,
+                training.seed,
+                widths.clone(),
+                index,
+            )?;
+            if runtime.selected_count != selected_count
+                || runtime.registry.contract_sha256() != registry.contract_sha256()
+                || runtime.policy.id().map_err(|e| e.to_string())?
+                    != master_policy.id().map_err(|e| e.to_string())?
+            {
+                return Err("replica feature runtime differs from the master contract".into());
+            }
+            let device = Device::Cuda(index);
+            let variables = VarStore::new(device);
             let model = FusionDistanceField::new_for_policy(
                 &variables.root(),
                 &runtime.registry,
                 &runtime.policy,
-                Device::Cuda(index),
-                model_config,
+                device,
+                model_config.clone(),
             )
             .map_err(|e| e.to_string())?;
-            Some(BoundReplica {
-                registry: runtime.registry,
-                plans: runtime.plans,
-                model,
-                variables,
-            })
-        } else {
-            None
-        };
+            replicas.push(BoundReplica { plans: runtime.plans, model, variables });
+        }
         Ok(Self {
             registry,
             dataset,
@@ -127,7 +127,7 @@ impl BoundField {
             objective,
             model,
             variables,
-            replica,
+            replicas,
         })
     }
 }

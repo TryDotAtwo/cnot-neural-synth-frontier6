@@ -124,3 +124,65 @@ fn is_permutation(order: &[usize], size: usize) -> bool {
     }
     true
 }
+
+#[cfg(any(feature = "cuda", test))]
+pub(crate) type RankWork = Vec<(usize, Vec<usize>)>;
+
+/// Keep logical positions so sampled Bellman candidates are independent of rank.
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn partition_batch(indices: &[usize], ranks: usize, sequential: bool) -> Vec<RankWork> {
+    let mut work = vec![Vec::new(); ranks];
+    if sequential {
+        for (position, &index) in indices.iter().enumerate() {
+            work[position % ranks].push((position, vec![index]));
+        }
+    } else {
+        let base = indices.len() / ranks;
+        let remainder = indices.len() % ranks;
+        let mut position = 0;
+        for (rank, work) in work.iter_mut().enumerate() {
+            let count = base + usize::from(rank < remainder);
+            work.push((position, indices[position..position + count].to_vec()));
+            position += count;
+        }
+    }
+    work
+}
+
+
+#[cfg(test)]
+mod data_parallel_tests {
+    use super::{partition_batch, Sampler};
+
+    #[test]
+    fn global_batch_64_visits_every_position_once_across_eight_ranks() {
+        let mut sampler = Sampler::new(17, 123).unwrap();
+        let indices = sampler.next(64).unwrap();
+        for sequential in [false, true] {
+            let work = partition_batch(&indices, 8, sequential);
+            assert_eq!(work.len(), 8);
+            let mut ordered = Vec::new();
+            for shards in work {
+                assert_eq!(shards.iter().map(|(_, rows)| rows.len()).sum::<usize>(), 8);
+                for (start, rows) in shards {
+                    ordered.extend(rows.into_iter().enumerate().map(|(i, row)| (start + i, row)));
+                }
+            }
+            ordered.sort_unstable();
+            assert_eq!(ordered, indices.iter().copied().enumerate().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn uneven_partitions_keep_global_positions_and_two_rank_split() {
+        let indices = [10, 11, 12, 13, 14];
+        assert_eq!(
+            partition_batch(&indices, 2, false),
+            vec![vec![(0, vec![10, 11, 12])], vec![(3, vec![13, 14])]]
+        );
+        assert_eq!(
+            partition_batch(&indices, 3, true),
+            vec![vec![(0, vec![10]), (3, vec![13])], vec![(1, vec![11]), (4, vec![14])], vec![(2, vec![12])]]
+        );
+    }
+}

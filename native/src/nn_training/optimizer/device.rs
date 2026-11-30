@@ -124,6 +124,10 @@ impl FlatAdamW {
         Ok(())
     }
 
+    pub(in crate::nn_training) fn weights(&self) -> &Tensor {
+        &self.weights
+    }
+
     pub(in crate::nn_training) fn group_count(&self) -> i64 {
         self.groups
     }

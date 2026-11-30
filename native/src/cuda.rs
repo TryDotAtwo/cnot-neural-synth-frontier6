@@ -49,6 +49,8 @@ pub(crate) use paid_basis_features::{
 pub(crate) use paid_shear::{launch_paid_shear, PaidShearArgs};
 
 unsafe extern "C" {
+    #[cfg(target_os = "linux")]
+    fn cnot103_cuda_nccl(tensors: *const *const c_void, count: usize, reduce: i32) -> i32;
     fn cnot103_cuda_exchange_device(device_index: i32, previous: &mut i32) -> i32;
     fn cnot103_cuda_current_stream(device_index: i32, stream: *mut *mut c_void) -> i32;
     fn cnot103_cuda_launch_children(
@@ -136,6 +138,19 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> i32;
     fn cnot103_cuda_synchronize(stream: *mut c_void) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn training_collective(tensors: &[tch::Tensor], reduce: bool) -> Result<(), tch::TchError> {
+    let handles: Vec<*const c_void> = tensors.iter().map(|tensor| tensor.as_ptr().cast()).collect();
+    // SAFETY: the live tch tensors own the ATen handles during the call.
+    // The caller keeps their storage ordered on the same CUDA streams.
+    let status = unsafe { cnot103_cuda_nccl(handles.as_ptr(), handles.len(), i32::from(reduce)) };
+    if status == 0 {
+        return Ok(());
+    }
+    let operation = if reduce { "reduce" } else { "broadcast" };
+    Err(tch::TchError::Torch(format!("training NCCL {operation} failed (status {status})")))
 }
 
 pub fn current_stream(device_index: usize) -> Result<*mut c_void, &'static str> {

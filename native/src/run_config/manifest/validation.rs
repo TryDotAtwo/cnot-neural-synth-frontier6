@@ -118,7 +118,7 @@ fn validate_cuda_devices(
     if devices.is_empty() {
         return Ok(());
     }
-    if !matches!(devices.len(), 1 | 2)
+    if devices.len() > 8
         || devices[0] != master
         || devices
             .iter()
@@ -126,12 +126,12 @@ fn validate_cuda_devices(
             .any(|(index, device)| devices[..index].contains(device))
     {
         return Err(
-            "cuda_devices must name one or two distinct devices, with cuda_device as the master"
+            "cuda_devices must name up to eight distinct devices, with cuda_device as the master"
                 .into(),
         );
     }
-    if devices.len() == 2 && batch_size < 2 {
-        return Err("two CUDA devices require batch_size of at least two".into());
+    if batch_size < devices.len() {
+        return Err("batch_size must be at least the number of CUDA devices".into());
     }
     Ok(())
 }
@@ -154,17 +154,19 @@ mod cuda_device_tests {
     use super::validate_cuda_devices;
 
     #[test]
-    fn accepts_single_dual_and_legacy_device_selection() {
+    fn accepts_single_dual_eight_and_legacy_device_selection() {
         assert!(validate_cuda_devices(0, &[0], 4).is_ok());
         assert!(validate_cuda_devices(0, &[0, 1], 4).is_ok());
         assert!(validate_cuda_devices(0, &[], 4).is_ok());
+        assert!(validate_cuda_devices(3, &[3, 1, 2, 0, 7, 6, 5, 4], 8).is_ok());
     }
 
     #[test]
     fn rejects_mismatched_duplicate_oversized_and_underbatched_selections() {
         assert!(validate_cuda_devices(0, &[1], 4).is_err());
         assert!(validate_cuda_devices(0, &[0, 0], 4).is_err());
-        assert!(validate_cuda_devices(0, &[0, 1, 2], 4).is_err());
+        assert!(validate_cuda_devices(0, &[0, 1, 2, 3, 4, 5, 6, 7, 8], 9).is_err());
+        assert!(validate_cuda_devices(0, &[0, 1, 2, 3, 4, 5, 6, 7], 7).is_err());
         assert!(validate_cuda_devices(0, &[0, 1], 1).is_err());
     }
 }

@@ -12,6 +12,8 @@ mod sampler;
 pub use progress::Progress;
 pub use python_random::PythonRandomSnapshot;
 pub use sampler::{Sampler, SamplerSnapshot};
+#[cfg(feature = "cuda")]
+pub(crate) use sampler::{partition_batch, RankWork};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrainingError {

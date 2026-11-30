@@ -2,6 +2,7 @@
 //! records are already bound to the checkpoint contract.
 use super::FullGraphObjectiveRunner;
 use crate::device_feature_plan::DeviceFeaturePlan;
+use crate::model::FusionDistanceField;
 use crate::nn_training::{NeuralTrainer, StepOutcome, TchTrainingError};
 use crate::objective::training::device::{BatchAudit, DeviceTrainingData};
 use crate::objective::{ExposureLedger, FullGraphObjective};
@@ -50,18 +51,19 @@ impl<'a> FullGraphObjectiveRunner<'a> {
     pub fn into_data_parallel(
         self,
         primary_plans: HashMap<u32, DeviceFeaturePlan>,
-        replica_model: &'a crate::model::FusionDistanceField,
-        replica_variables: &'a mut VarStore,
-        replica_plans: HashMap<u32, DeviceFeaturePlan>,
+        replicas: Vec<DeviceTrainingReplica<'a>>,
     ) -> Result<DeviceDataParallelRunner<'a>, String> {
         let Device::Cuda(primary_index) = self.model.device() else {
             return Err("data-parallel runner requires a CUDA master model".into());
         };
-        let Device::Cuda(replica_index) = replica_model.device() else {
-            return Err("data-parallel replica model requires CUDA".into());
-        };
-        if primary_index == replica_index || replica_variables.device() != replica_model.device() {
-            return Err("data-parallel models must use distinct CUDA variable stores".into());
+        let mut devices = BTreeSet::from([primary_index]);
+        for replica in &replicas {
+            let Device::Cuda(index) = replica.model.device() else {
+                return Err("data-parallel replica model requires CUDA".into());
+            };
+            if !devices.insert(index) || replica.variables.device() != replica.model.device() {
+                return Err("data-parallel models must use distinct CUDA variable stores".into());
+            }
         }
         if self.objective.policy.evaluations.is_some() {
             return Err(
@@ -80,34 +82,48 @@ impl<'a> FullGraphObjectiveRunner<'a> {
                 primary_index,
             )
         })?;
-        let replica = crate::stage_profile::measure("replica_training_data_prepare", || {
-            DeviceTrainingData::prepare(
-                self.objective,
-                self.records,
-                self.admission,
-                replica_plans,
-                replica_index,
-            )
-        })?;
+        let replicas = replicas.into_iter().map(|replica| {
+            let Device::Cuda(index) = replica.model.device() else {
+                unreachable!("validated replica device")
+            };
+            let data = crate::stage_profile::measure("replica_training_data_prepare", || {
+                DeviceTrainingData::prepare(
+                    self.objective,
+                    self.records,
+                    self.admission,
+                    replica.plans,
+                    index,
+                )
+            })?;
+            Ok(PreparedReplica { model: replica.model, variables: replica.variables, data })
+        }).collect::<Result<Vec<_>, String>>()?;
         if self.objective.config.prevalidated_device_closure {
             self.objective.closure_verified = true;
         }
         Ok(DeviceDataParallelRunner {
             source: self,
             primary,
-            replica_model,
-            replica_variables,
-            replica,
+            replicas,
         })
     }
+}
+
+pub struct DeviceTrainingReplica<'a> {
+    pub model: &'a mut FusionDistanceField,
+    pub variables: &'a VarStore,
+    pub plans: HashMap<u32, DeviceFeaturePlan>,
+}
+
+struct PreparedReplica<'a> {
+    model: &'a mut FusionDistanceField,
+    variables: &'a VarStore,
+    data: DeviceTrainingData,
 }
 
 pub struct DeviceDataParallelRunner<'a> {
     pub(crate) source: FullGraphObjectiveRunner<'a>,
     primary: DeviceTrainingData,
-    replica_model: &'a crate::model::FusionDistanceField,
-    replica_variables: &'a mut VarStore,
-    replica: DeviceTrainingData,
+    replicas: Vec<PreparedReplica<'a>>,
 }
 
 impl DeviceFullGraphRunner<'_> {
@@ -172,45 +188,28 @@ impl DeviceDataParallelRunner<'_> {
         attempts: u64,
         batch_size: usize,
     ) -> Result<StepOutcome, TchTrainingError> {
-        let DeviceDataParallelRunner {
-            source,
-            primary,
-            replica_model,
-            replica_variables,
-            replica,
-        } = self;
-        let records = source.records;
-        let sequential = source.objective.config.sequential_batch_gradients;
-        let audit_entries = if sequential { batch_size } else { batch_size.min(2) };
-        let mut attempt = trainer.progress().attempted;
+        let records = self.source.records;
+        let model = self.source.model;
+        let primary = &self.primary;
+        let sequential = self.source.objective.config.sequential_batch_gradients;
+        let audit_entries = if sequential { batch_size } else { self.replicas.len() + 1 };
+        let mut replicas: Vec<_> = self.replicas.iter_mut().map(|replica| {
+            let model = &mut *replica.model;
+            let data = &mut replica.data;
+            let compute = move |indices: &[usize], attempt, position| {
+                data.compute_at_position(model, indices, attempt, position)
+            };
+            (compute, replica.variables)
+        }).collect();
         trainer.run_device_data_parallel_block(
-            source.model,
-            source.variables,
-            replica_variables,
+            model,
+            self.source.variables,
+            &mut replicas,
             attempts,
             batch_size,
             sequential,
-            &mut Vec::new(),
-            |journal, replica_index, indices, position| {
-                let (loss, audit) = if replica_index == 0 {
-                    primary.compute_at_position(source.model, indices, attempt, position)?
-                } else {
-                    replica.compute_at_position(
-                        replica_model,
-                        indices,
-                        attempt,
-                        position,
-                    )?
-                };
-                journal.push(audit);
-                if position + indices.len() == batch_size {
-                    attempt = attempt.wrapping_add(1);
-                }
-                Ok(loss)
-            },
-            |journal| {
-                commit_exposures(source.objective, records, journal, audit_entries)
-            },
+            |indices, attempt, position| primary.compute_at_position(model, indices, attempt, position),
+            |journal| commit_exposures(self.source.objective, records, journal, audit_entries),
         )
     }
 }

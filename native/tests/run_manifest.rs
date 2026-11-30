@@ -345,8 +345,24 @@ fn gl4_manifest(search_panel: bool, retain_variable: &str) -> (std::path::PathBu
 #[test]
 #[ignore = "runs the full 102-input CLI step/save/fresh-process-resume workflow on CUDA"]
 fn cli_fresh_checkpoint_resume_executes_next_update_in_a_new_process() {
-    let (directory, retained, mut manifest) = gl4_manifest(false, "CNOT103_CLI_TEST_ARTIFACTS");
+    assert_cli_resume(&[0], 1, "CNOT103_CLI_TEST_ARTIFACTS");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires eight physical CUDA devices and PyTorch NCCL"]
+fn cli_eight_gpu_batch_64_resumes_in_a_new_process() {
+    assert_cli_resume(&[0, 1, 2, 3, 4, 5, 6, 7], 64, "CNOT103_EIGHT_GPU_CLI_TEST_ARTIFACTS");
+}
+
+fn assert_cli_resume(devices: &[usize], batch: usize, artifact_env: &str) {
+    let (directory, retained, mut manifest) = gl4_manifest(false, artifact_env);
     let manifest_path = directory.join("run.json");
+    if devices.len() > 1 {
+        manifest["training"]["cuda_devices"] = json!(devices);
+        manifest["training"]["batch_size"] = json!(batch);
+        manifest["objective"]["sequential_batch_gradients"] = json!(true);
+    }
 
     manifest["resume"] = json!(false);
     fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -354,6 +370,8 @@ fn cli_fresh_checkpoint_resume_executes_next_update_in_a_new_process() {
     if retained {
         fs::copy(&manifest_path, directory.join("fresh.json")).unwrap();
     }
+    assert_eq!(first["cuda_devices"], json!(devices));
+    assert_eq!(first["batch_size"], json!(batch));
     assert_eq!(first["start_progress"]["attempted"], 0);
     assert_eq!(first["end_progress"]["attempted"], 1);
     assert_eq!(first["end_progress"]["accepted"], 1);

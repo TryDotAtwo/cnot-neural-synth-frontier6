@@ -27,7 +27,7 @@ use fingerprint::{
     ObjectiveFingerprintInput,
 };
 #[cfg(feature = "cuda")]
-pub use runner::device::{DeviceDataParallelRunner, DeviceFullGraphRunner};
+pub use runner::device::{DeviceDataParallelRunner, DeviceFullGraphRunner, DeviceTrainingReplica};
 pub use runner::FullGraphObjectiveRunner;
 
 #[derive(Clone, Debug)]

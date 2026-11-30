@@ -24,6 +24,8 @@ TARGET_ATTEMPTS = 250_000  # Historical maximum, only used when explicitly reque
 DEFAULT_TARGET_ATTEMPTS = 2
 INVOCATION_ATTEMPTS = 2
 BATCH_SIZE = 4
+MAX_CUDA_DEVICES = 8
+EIGHT_GPU_BATCH_SIZE = 64
 MODEL_ARCHITECTURE: dict[str, int] = {
     "wire_dim": 744,
     "pair_dim": 186,
@@ -277,9 +279,14 @@ def build_manifest(
     attempts: int = INVOCATION_ATTEMPTS,
     target_attempts: int = DEFAULT_TARGET_ATTEMPTS,
     gpu_count: int = 2,
+    batch_size: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    if type(gpu_count) is not int or gpu_count not in (1, 2):
-        raise ValueError("GPU count must be one or two")
+    if type(gpu_count) is not int or not 1 <= gpu_count <= MAX_CUDA_DEVICES:
+        raise ValueError("GPU count must be between one and eight")
+    if batch_size is None:
+        batch_size = EIGHT_GPU_BATCH_SIZE if gpu_count == MAX_CUDA_DEVICES else max(BATCH_SIZE, gpu_count)
+    if type(batch_size) is not int or batch_size < gpu_count:
+        raise ValueError("batch size must be at least the GPU count")
     contexts = validate_profile(profile)
     _validate_run_inputs(
         dataset_path, dataset_sha256, checkpoint_dir, resume, attempts, target_attempts
@@ -295,7 +302,7 @@ def build_manifest(
             "cuda_devices": list(range(gpu_count)),
             "attempts": attempts,
             "target_attempts": target_attempts,
-            "batch_size": BATCH_SIZE,
+            "batch_size": batch_size,
             "checkpoint_every_attempts": CHECKPOINT_EVERY,
         },
         "feature_policy": {
@@ -478,7 +485,8 @@ def main() -> int:
     parser.add_argument("--checkpoint-dir")
     parser.add_argument("--attempts", type=int, default=INVOCATION_ATTEMPTS)
     parser.add_argument("--target-attempts", type=int, default=DEFAULT_TARGET_ATTEMPTS)
-    parser.add_argument("--gpu-count", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--gpu-count", type=int, choices=range(1, MAX_CUDA_DEVICES + 1), default=2)
+    parser.add_argument("--batch-size", type=int, help="Global batch size (default: 64 on eight GPUs, otherwise max(4, GPU count))")
     parser.add_argument("--output", required=True)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--self-test", action="store_true")
@@ -528,6 +536,7 @@ def main() -> int:
             args.attempts,
             args.target_attempts,
             args.gpu_count,
+            args.batch_size,
         )
         output_path = pathlib.Path(args.output)
         provenance_path = output_path.with_suffix(output_path.suffix + ".provenance.json")

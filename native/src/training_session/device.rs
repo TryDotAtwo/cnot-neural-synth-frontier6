@@ -1,10 +1,8 @@
 use super::{FullGraphTrainingSession, TrainingSessionReport};
 use crate::device_feature_plan::DeviceFeaturePlan;
-use crate::model::FusionDistanceField;
 use crate::nn_training::TchTrainingError;
-use crate::objective::FullGraphObjectiveRunner;
+use crate::objective::{DeviceTrainingReplica, FullGraphObjectiveRunner};
 use std::collections::HashMap;
-use tch::nn::VarStore;
 
 impl FullGraphTrainingSession<'_> {
     /// Use the same pinned session/checkpoint lifecycle, with the resident
@@ -55,15 +53,13 @@ impl FullGraphTrainingSession<'_> {
         }
     }
 
-    /// Train with two CUDA replicas while keeping one sampler, optimizer, and
+    /// Train on multiple CUDA devices while keeping one sampler, optimizer, and
     /// checkpoint owner on the master device.
     pub fn run_device_data_parallel_attempts(
         &mut self,
         attempts: u64,
         plans: HashMap<u32, DeviceFeaturePlan>,
-        replica_model: &FusionDistanceField,
-        replica_variables: &mut VarStore,
-        replica_plans: HashMap<u32, DeviceFeaturePlan>,
+        replicas: Vec<DeviceTrainingReplica<'_>>,
     ) -> Result<TrainingSessionReport, TchTrainingError> {
         if attempts == 0 {
             return Err(TchTrainingError::Invalid(
@@ -81,7 +77,7 @@ impl FullGraphTrainingSession<'_> {
                 self.admission,
             )
             .and_then(|r| {
-                r.into_data_parallel(plans, replica_model, replica_variables, replica_plans)
+                r.into_data_parallel(plans, replicas)
             })
         })
         .map_err(TchTrainingError::Objective)?;
