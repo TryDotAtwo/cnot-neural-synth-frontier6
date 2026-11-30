@@ -69,8 +69,8 @@ jobs:
           export LD_LIBRARY_PATH="$torch_lib:/usr/local/cuda/lib64"
 
           cargo build --release --locked --no-default-features --bin cnot103-validate-data
-          cargo build --release --locked --features cuda --bin cnot103-validate-manifest --bin cnot103-train
-          for name in cnot103-validate-data cnot103-validate-manifest cnot103-train; do
+          cargo build --release --locked --features cuda --bin cnot103-validate-manifest --bin cnot103-train --bin cnot103-search --bin cnot103-hamming-search
+          for name in cnot103-validate-data cnot103-validate-manifest cnot103-train cnot103-search cnot103-hamming-search; do
             install -m 755 "$CARGO_TARGET_DIR/release/$name" "/out/package/$name"
           done
 
@@ -85,13 +85,13 @@ jobs:
             python -c 'import torch; print("torch=", torch.__version__, "cuda=", torch.version.cuda, "cxx11_abi=", torch.compiled_with_cxx11_abi())'
             readelf -d cnot103-train | grep -E 'NEEDED|RPATH|RUNPATH'
           } > build-provenance.txt
-          sha256sum cnot103-validate-data cnot103-validate-manifest cnot103-train \
+          sha256sum cnot103-validate-data cnot103-validate-manifest cnot103-train cnot103-search cnot103-hamming-search \
             cuda-architectures.txt build-provenance.txt > SHA256SUMS
-          tar -czf /out/cnot-molab-sm120-b9cd3c7.tar.gz \
-            cnot103-validate-data cnot103-validate-manifest cnot103-train \
+          tar -czf /out/cnot-molab-sm120-search-b9cd3c7.tar.gz \
+            cnot103-validate-data cnot103-validate-manifest cnot103-train cnot103-search cnot103-hamming-search \
             cuda-architectures.txt build-provenance.txt SHA256SUMS
           BUILD_SCRIPT
-          ls -lh "$output/cnot-molab-sm120-b9cd3c7.tar.gz"
+          ls -lh "$output/cnot-molab-sm120-search-b9cd3c7.tar.gz"
 
       - name: Check out build branch for transfer
         uses: actions/checkout@v4
@@ -103,14 +103,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          package="$RUNNER_TEMP/cnot-molab-sm120/cnot-molab-sm120-b9cd3c7.tar.gz"
+          package="$RUNNER_TEMP/cnot-molab-sm120/cnot-molab-sm120-search-b9cd3c7.tar.gz"
           test "$(stat --format=%s "$package")" -le 94371840
           cd transfer-checkout
-          install -Dm644 "$package" dist/cnot-molab-sm120-b9cd3c7.tar.gz
-          sha256sum dist/cnot-molab-sm120-b9cd3c7.tar.gz
+          install -Dm644 "$package" dist/cnot-molab-sm120-search-b9cd3c7.tar.gz
+          sha256sum dist/cnot-molab-sm120-search-b9cd3c7.tar.gz
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -f dist/cnot-molab-sm120-b9cd3c7.tar.gz
-          git commit -m 'Store verified CNOT SM120 build for Molab'
+          git add -f dist/cnot-molab-sm120-search-b9cd3c7.tar.gz
+          git commit -m 'Store verified CNOT SM120 search build for Molab'
           git push origin "HEAD:$GITHUB_REF"
           git rev-parse HEAD
