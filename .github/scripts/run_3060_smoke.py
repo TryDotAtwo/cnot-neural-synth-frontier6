@@ -143,24 +143,24 @@ class Pilot(Supervisor):
                 in csv.reader(stdout.splitlines())]
 
     def validate_cuda(self) -> None:
-        devices = self.gpu_sample()
-        if len(devices) != 2 or any(
-            not re.search(r"\brtx 3060\b", name, flags=re.I)
-            or re.search(r"\bti\b", name, flags=re.I) or total < 12_000
-            for name, total, _ in devices
-        ):
-            raise ValueError("expected two 12 GB RTX 3060 GPUs")
-        command = (
-            "import torch; "
-            "assert torch.cuda.device_count() == 2; "
-            "assert all(torch.cuda.get_device_capability(i) == (8,6) for i in range(2)); "
-            "assert all('RTX 3060' in torch.cuda.get_device_name(i) and "
-            "torch.cuda.get_device_properties(i).total_memory >= 12000*1024**2 "
-            "for i in range(2)); "
-            "assert all(torch.ones(1,device=f'cuda:{i}').item() == 1 for i in range(2))"
-        )
-        self._run("cuda", [sys.executable, "-c", command])
-        _write_new_private_json(self.report_file("hardware", ".private.json"), {"devices": devices})
+        command = """
+import json
+import re
+import torch
+
+assert torch.version.cuda == "12.8" and torch.cuda.device_count() == 2
+devices = []
+for index in range(2):
+    props = torch.cuda.get_device_properties(index)
+    assert re.fullmatch(r"(?:NVIDIA )?(?:GeForce )?RTX 3060", props.name, re.IGNORECASE)
+    assert (props.major, props.minor) == (8, 6)
+    # The provider verifies the nominal 12 GB. CUDA exposes usable memory.
+    assert props.total_memory >= 11 * 1024**3
+    assert torch.ones(1, device=f"cuda:{index}").item() == 1
+    devices.append({"name": props.name, "usable_bytes": props.total_memory})
+print(json.dumps({"devices": devices}))
+"""
+        self._run("cuda", [sys.executable, "-c", command], json_stdout=True)
 
     def train(self, name: str, batch: int, start: int, end: int, target: int) -> dict:
         checkpoint_dir = self.root / f"batch{batch}-checkpoints"
